@@ -32,6 +32,11 @@ import { createRequire } from "node:module";
 //   mid-sentence at 4096 chars (16384 for tools loaded through tool search), so long
 //   pi tools lost their tail; pi's own providers send them whole. 16384 is CC's own
 //   larger limit and still stops a runaway description.
+// - MUSTER_HOOK_DISABLE=1: the child inherits $TMUX and the pane's process
+//   ancestry, so the user's `muster hook` SessionStart/SessionEnd hooks would
+//   reclaim and then tombstone the hosting pi session's bus row on every
+//   request, leaving the pane permanently "departed" (muster >= 0.16 honors
+//   the guard).
 export const CC_CHILD_ENV = {
 	ENABLE_CLAUDEAI_MCP_SERVERS: "0",
 	DISABLE_AUTO_COMPACT: "1",
@@ -40,6 +45,7 @@ export const CC_CHILD_ENV = {
 	CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "1",
 	CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
 	CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: "16384",
+	MUSTER_HOOK_DISABLE: "1",
 } as const;
 
 // Set by Claude Code on its own child processes (eXe(), its session-env list and
