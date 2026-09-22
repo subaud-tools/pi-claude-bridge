@@ -81,6 +81,29 @@ export function ccChildEnv(overrides: Record<string, string> = {}, parent: NodeJ
 	return { ...env, ...CC_CHILD_ENV };
 }
 
+// Child env stamped with the captured top-level pi session id as
+// AGENT_SESSION_ID. muster reads AGENT_SESSION_ID (harnessenv.FromEnv) for caller
+// identity on its MCP server and hook paths; stamping the top-level id overwrites
+// any stale value a child inherited (e.g. a pi-subagents subagent's), so muster
+// attributes the child's calls to the hosting session. MUSTER_HOOK_DISABLE covers
+// only the hook path, not the MCP caller-identity path, so this stamping is still
+// load-bearing. An empty captured id unsets the key so a stale inherited value
+// never leaks through.
+//
+// AGENT_SESSION_CHILD=1 marks the child as part of the hosting session, so
+// tools-common's harness rule prefers AGENT_SESSION_ID over the child's own
+// CLAUDE_CODE_SESSION_ID. It is set only alongside a stamped id and unset
+// otherwise, so an inherited marker never outlives the id it vouched for.
+export function stampedChildEnv(base: NodeJS.ProcessEnv, captured: string | undefined): Record<string, string | undefined> {
+	const id = captured?.trim() || undefined;
+	return {
+		...base,
+		AGENT_SESSION_ID: id,
+		AGENT_SESSION_CHILD: id ? "1" : undefined,
+		...CC_CHILD_ENV,
+	};
+}
+
 // Pi owns context files on the provider path, so Claude Code must not load its
 // own on top: otherwise project CLAUDE.md/AGENTS.md files arrive twice, and
 // ~/.claude/CLAUDE.md — a user persona written for a harness that is not the
