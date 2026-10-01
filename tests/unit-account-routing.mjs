@@ -23,7 +23,7 @@ const history = () => [
 ];
 const PI = "pi-account-routing";
 // Upstream's sync signature: (messages, cwd, toolNames, model, piSessionId, traceCallId, promptDigest, claudeDir).
-const sync = (cwd, claudeDir) => __test.syncSharedSession(history(), cwd, new Map(), "", PI, undefined, "", claudeDir);
+const sync = (cwd, claudeDir) => __test.syncSharedSession(history(), cwd, new Map(), "", PI, undefined, "", undefined, claudeDir);
 
 /** A session recorded under claudeDir, registered as the pi session's mirror. */
 function seed(cwd, claudeDir) {
