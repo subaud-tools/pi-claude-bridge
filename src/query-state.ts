@@ -7,6 +7,7 @@
 // Extracted from index.ts so tests can import without activating the extension.
 
 import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Account } from "./accounts.js";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
 import { LiveRecording } from "./session-sync.js";
@@ -89,9 +90,6 @@ export class QueryContext {
 	/** Last rate-limit rejection seen on this query. Claude Code sends it just before the
 	 *  failure it caused, which is the only thing tying the two together. */
 	rateLimitRejection: { rateLimitType?: string; resetsAt?: number } | null = null;
-	/** Highest 5% utilization bucket we notified for, so repeat rate_limit_event spam is suppressed. */
-	lastRateLimitWarnStep: number | null = null;
-	lastRateLimitWarnThreshold: number | undefined;
 	/** Already warned that this query billed Extra Usage with the plan limit not reached. */
 	warnedUnplannedOverage = false;
 	/** pi session this query serves, from SimpleStreamOptions.sessionId at fresh-query
@@ -101,6 +99,11 @@ export class QueryContext {
 	 *  supply an id.
 	 */
 	piSessionId: string | null = null;
+	/** The account this query runs under, captured once at query start so a mid-turn
+	 *  switch (the switch-all listener polls every 1s) cannot change whose usage a
+	 *  rate_limit_event this query receives gets attributed to. Null for a query
+	 *  context tests construct without going through the provider's fresh-query path. */
+	account: Account | null = null;
 	/** The SDK query's id in the cache trace (src/cache-trace.ts); undefined when
 	 *  tracing is off. Routes a continuation's records to the query it feeds. */
 	traceQueryId: string | undefined;

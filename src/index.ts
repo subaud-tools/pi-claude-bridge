@@ -1,6 +1,6 @@
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
-import { getModels } from "@earendil-works/pi-ai/compat";
-import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { getApiProvider, getModels, registerApiProvider, unregisterApiProviders } from "@earendil-works/pi-ai/compat";
+import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { createSession, deleteSession, getSessionPath } from "cc-session-io";
@@ -16,7 +16,7 @@ import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { digestMessage, digestMessages } from "./message-digests.js";
-import { compareHistory, copyRecording, importHistory, LiveRecording, type Recording, type SessionState } from "./session-sync.js";
+import { compareHistory, copyRecording, importHistory, LiveRecording, recordedClaudeDir, type Recording, type SessionState } from "./session-sync.js";
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
@@ -29,7 +29,34 @@ import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
 import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
-import { CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText } from "./cc-child.js";
+import { CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText as rawResultErrorText, stampedChildEnv } from "./cc-child.js";
+import {
+	isOverageEventMissingUtilization,
+	publishProviderUsage,
+	registerClaudeUsageAdapter,
+	rememberOverageResetsAt,
+	snapshotFromClaudeRateLimitInfo,
+	snapshotFromClaudeUsage,
+	type ProviderUsageAdapterV1,
+	type ProviderUsageEventV1,
+	type ProviderUsageSnapshotV1,
+} from "./usage-bus.js";
+import {
+	accountClaudeDir,
+	accountEnv,
+	accountUsageIdentity,
+	getActiveAccount,
+	signedOutText,
+	subscribeActiveAccountChange,
+	type Account,
+} from "./accounts.js";
+import { registerAccounts } from "./account-command.js";
+import {
+	notifyWithStandaloneSessionPolicy,
+	resetStandaloneWarningState,
+	restoreStandaloneWarningState,
+	type StandaloneWarningContext,
+} from "./usage-warning-state.js";
 
 /** Unconditional diagnostic dump — for "should never happen" paths. Creates pi's agent
  *  dir itself: callers run inside streamSimple, where a missing dir must not throw. */
@@ -53,6 +80,99 @@ const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 const MODELS = buildModels(getModels("anthropic"));
 let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
+
+// The process's TOP-LEVEL pi session id, captured at the first real session_start
+// (see the session_start handler). Stamped onto every spawned CC child via
+// stampedChildEnv so muster attributes children to the hosting session. Not named
+// piSessionId: upstream's per-query `piSessionId` (options.sessionId, which is a
+// subagent's own id inside a subagent) would shadow it in streamClaudeAgentSdk.
+let topLevelPiSessionId: string | undefined;
+
+/** Environment for a Claude Code child: upstream's ccChildEnv (pi's provider env,
+ *  parent-session markers dropped), stamped with the hosting session's id, then
+ *  pointed at the account's login. */
+function childEnvFor(overrides: Record<string, string> | undefined, account: Account): NodeJS.ProcessEnv {
+	return accountEnv(stampedChildEnv(ccChildEnv(overrides), topLevelPiSessionId), account) as NodeJS.ProcessEnv;
+}
+
+function resultErrorText(message: SDKMessage): string | undefined {
+	const text = rawResultErrorText(message);
+	return text === undefined ? undefined : signedOutText(text, getActiveAccount()) ?? text;
+}
+
+// Module-global for the same reason as ACTIVE_STREAM_SIMPLE_KEY: in-process child
+// extension instances share this module and must not replace or unregister the
+// top-level session's account-usage adapter.
+let unregisterClaudeUsageAdapter: (() => void) | undefined;
+
+// The most recent COMPLETE inline usage snapshot parsed from an SDK rate_limit_event's
+// `unifiedWindows`. The registered usage adapter prefers this over polling so the meter
+// reflects the freshest data the inference stream already delivered. Kept per
+// account: after a switch, another account's snapshot would be the wrong meter.
+const inlineUsageSnapshots = new Map<string, ProviderUsageSnapshotV1>();
+
+function setInlineUsageSnapshot(snapshot: ProviderUsageSnapshotV1 | undefined, account: Account = getActiveAccount()): void {
+	if (snapshot === undefined) inlineUsageSnapshots.clear();
+	else inlineUsageSnapshots.set(account.id, snapshot);
+}
+
+function cachedUsageForActiveAccount(): ProviderUsageSnapshotV1 | undefined {
+	return inlineUsageSnapshots.get(getActiveAccount().id);
+}
+
+/** A later overage rate_limit_event can learn a reset time an already-cached inline snapshot
+ *  didn't have. Cheap to patch in place onto that account's cached spend/overage window, so a
+ *  consumer reading the cache before the next refresh still sees it. */
+function updateCachedOverageResetsAt(accountId: string, resetsAt: number): void {
+	const cached = inlineUsageSnapshots.get(accountId);
+	if (!cached) return;
+	const windows = cached.windows.map((window) => (window.scope.kind === "overage" ? { ...window, resetsAt } : window));
+	inlineUsageSnapshots.set(accountId, { ...cached, windows });
+}
+
+// At most one usage refresh per account per this window, triggered by an overage rate_limit_event
+// that carried no usable utilization (see isOverageEventMissingUtilization): several such events
+// can arrive in quick succession, but only the first needs to kick off a refresh.
+const OVERAGE_REFRESH_DEBOUNCE_MS = 30_000;
+const lastOverageRefreshRequestedAt = new Map<string, number>();
+// Test-only: lets a test await the in-flight refresh a requestOverageRefresh or account-switch
+// call started, keyed by account id. Shared by both triggers: whichever started most recently
+// for an account is the one a test observes, which is always the one that matters to wait on.
+const usageRefreshInFlight = new Map<string, Promise<void>>();
+
+function trackUsageRefresh(accountId: string, promise: Promise<void>): void {
+	usageRefreshInFlight.set(accountId, promise);
+	void promise.finally(() => {
+		if (usageRefreshInFlight.get(accountId) === promise) usageRefreshInFlight.delete(accountId);
+	});
+}
+
+/** Refresh an account's usage and publish the result. Used both by the debounced
+ *  overage-refresh trigger and by the on-every-switch refresh: a failed refresh is
+ *  swallowed either way, since pi-usage shows its own "checking"/"usage error" state
+ *  and a usage-meter refresh must never fail a turn. */
+async function refreshAndPublishUsageForAccount(account: Account): Promise<void> {
+	try {
+		const snapshot = await refreshClaudeUsage({ timeoutMs: 10_000 }, undefined, undefined, account);
+		publishProviderUsage({ version: 1, type: "snapshot", snapshot });
+	} catch {
+		// Swallowed; see doc comment above.
+	}
+}
+
+function requestOverageRefresh(account: Account): void {
+	const now = Date.now();
+	const last = lastOverageRefreshRequestedAt.get(account.id);
+	if (last !== undefined && now - last < OVERAGE_REFRESH_DEBOUNCE_MS) return;
+	lastOverageRefreshRequestedAt.set(account.id, now);
+	trackUsageRefresh(account.id, refreshAndPublishUsageForAccount(account));
+}
+
+// Ours among pi-ai's api-provider registrations, so shutdown removes only the one
+// this module instance made. Per instance, not per package: a subagent instance
+// that skipped registration must not be able to unregister the parent's.
+const API_PROVIDER_SOURCE_ID = `claude-bridge:${moduleInstanceId}`;
+let registeredApiProvider = false;
 
 // --- Session persistence ---
 
@@ -398,7 +518,7 @@ async function runIsolatedSummary(
 			prompt: promptText,
 			options: {
 				cwd,
-				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel }, ccChildEnv(options?.env)),
+				env: traceQueryStart(traceQueryId, { kind: "isolated-summary", callId: traceCallId, model: cliModel }, childEnvFor(options?.env, getActiveAccount())),
 				settings: { autoMemoryEnabled: false },
 				tools: [],
 				strictMcpConfig: true,
@@ -524,12 +644,12 @@ function verifyWrittenSession(
 		debug(`WARNING session verify: ${msg}`);
 		piUI?.notify(
 			`Session file issue: ${msg}\n` +
-			`cwd=${cwd} realpath=${safeRealpath(cwd)} CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR ?? "(unset)"}\n` +
+			`cwd=${cwd} realpath=${safeRealpath(cwd)} account=${getActiveAccount().name} CLAUDE_CONFIG_DIR=${accountClaudeDir(getActiveAccount()) ?? "(unset)"}\n` +
 			`Please copy and paste this message into a new issue at https://github.com/elidickinson/pi-claude-bridge/issues/new` +
 			(DEBUG ? ` and attach ${debugLogPath()}` : ` (rerun with CLAUDE_BRIDGE_DEBUG=1 to capture a debug log)`),
 			"warning",
 		);
-		diagDump("session_verify_fail", { msg, jsonlPath, cwd, realpath: safeRealpath(cwd), claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? null });
+		diagDump("session_verify_fail", { msg, jsonlPath, cwd, realpath: safeRealpath(cwd), claudeConfigDir: accountClaudeDir(getActiveAccount()) ?? null });
 	}
 }
 
@@ -554,7 +674,7 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void 
 	if (realCwd !== cwd) debug(`${label}: realpath(cwd)=${realCwd} (DIFFERS — symlink-resolved path is what CC SDK uses)`);
 	debug(`${label}: jsonlPath=${jsonlPath}`);
 	debug(`${label}: fileExists=${fileExists}${fileSize != null ? ` size=${fileSize}` : ""}`);
-	debug(`${label}: env.CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
+	debug(`${label}: account=${getActiveAccount().name} claudeDir=${accountClaudeDir(getActiveAccount()) ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
 }
 
 // Compare pi's values, then retain CC's own records up to the last valid cut.
@@ -568,15 +688,24 @@ function syncSharedSession(
 	piSessionId: string | null,
 	traceCallId: string | undefined,
 	promptDigest: string,
+	claudeDir: string | undefined = accountClaudeDir(getActiveAccount()),
 ): SyncResult {
 	let state = sessionStateFor(piSessionId);
 	const before = state;
+	// A session in another account's directory cannot be resumed from this one and
+	// is left alone (another pane may own it): this turn imports pi's history into
+	// a new session in the active account's directory.
+	const accountChanged = Boolean(state && recordedClaudeDir(state) !== claudeDir);
+	if (accountChanged) {
+		debug(`sync: account changed; importing pi history into ${claudeDir ?? "(default)"} ${sessionTag(piSessionId)}`);
+		state = null;
+	}
 	const history = nonSystemMessages(messages);
 	const priors = history.slice(0, turnStart(history));
 	const compared = state ? compareHistory(digestMessages(priors), state) : { commonPrefix: 0, cutCount: 0, equal: false };
 	let missingFile = false;
 	if (state) {
-		try { statSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR)); }
+		try { statSync(getSessionPath(state.ccSessionId, state.cwd, recordedClaudeDir(state))); }
 		catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			missingFile = true;
@@ -592,7 +721,7 @@ function syncSharedSession(
 	const row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
-	const reason = piSessionId == null ? "unattributed-history" : missingFile ? "missing-transcript" : !state ? "no-state"
+	const reason = piSessionId == null ? "unattributed-history" : accountChanged ? "account-changed" : missingFile ? "missing-transcript" : !state ? "no-state"
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
 	const decision = (path: string, after: string) => {
@@ -609,7 +738,7 @@ function syncSharedSession(
 		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state };
 	}
 	if (state) traceSnapshot({ callId: traceCallId, ccSession: state.ccSessionId, cwd: state.cwd, reason: "rebuild-rotate", writer: "no-known-writer" }, true);
-	const session = createSession({ projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR, model: modelId });
+	const session = createSession({ projectPath: cwd, claudeDir, model: modelId });
 	const targetSessionId = session.sessionId;
 	let recorded: Recording;
 	let records = 0;
@@ -629,8 +758,17 @@ function syncSharedSession(
 	} else {
 		// Nothing is kept, but the old transcript's @file expansions and tool results
 		// still belong to messages pi kept unchanged.
-		const transcript = state ? readTranscript(state) : [];
-		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, state?.digests ?? [], priors));
+		// After an account switch they are read from the other account's directory,
+		// when its file is still there.
+		const carry = state ?? (accountChanged ? before : null);
+		let transcript: ReturnType<typeof readTranscript> = [];
+		if (carry) {
+			try { transcript = readTranscript(carry); }
+			catch (error) {
+				if (state || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+		}
+		recorded = importHistory(session, priors, customToolNameToSdk, collectCarriedAttachments(transcript), recordedToolResults(transcript, carry?.digests ?? [], priors));
 		session.save();
 		records = session.records.length;
 	}
@@ -638,7 +776,9 @@ function syncSharedSession(
 	decision(row === 7 ? "prefix-write" : records ? "rebuild" : "clean-start", targetSessionId);
 	traceEvent("rebuild-written", { callId: traceCallId, piSessionId: piSessionId ?? null, ccSessionAfter: targetSessionId, records });
 	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
-	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, recorded, state };
+	// The identity token is the mirror still registered: after an account switch that
+	// is the other account's state, which this query's first commit replaces.
+	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, recorded, state: accountChanged ? before : state };
 }
 
 // The SDK's query(), or a test double (see setQuery).
@@ -648,6 +788,14 @@ let queryImpl: typeof query = query;
 export const __test = {
 	setQuery(fn: typeof query | null) {
 		queryImpl = fn ?? query;
+	},
+	setInlineUsageSnapshot,
+	cachedUsageForActiveAccount,
+	waitForOverageRefresh(accountId: string) {
+		return usageRefreshInFlight.get(accountId) ?? Promise.resolve();
+	},
+	resetOverageRefreshDebounceForTest() {
+		lastOverageRefreshRequestedAt.clear();
 	},
 	resetSharedSession(piSessionId?: string) {
 		// No id: full reset (the pre-map semantics — tests start from a blank slate),
@@ -699,10 +847,14 @@ export const __test = {
 	consumeQuery,
 	finalizeCurrentStream,
 	resultErrorText,
+	refreshClaudeUsage,
+	setUsageControlQuery: setUsageControlQueryForTest,
+	beginStandaloneWarningSession,
 	deliverToolResults,
 	drainForAbort,
 	CC_CHILD_ENV,
 	ccChildEnv,
+	stampedChildEnv,
 	buildMcpServers,
 };
 
@@ -768,6 +920,21 @@ setTraceNotifier((message) => {
 	piUI?.notify(message, "error");
 });
 const activeQueryContexts = new Set<QueryContext>();
+let standaloneWarningContext: StandaloneWarningContext | null = null;
+
+function beginStandaloneWarningSession(
+	pi: Pick<ExtensionAPI, "appendEntry">,
+	ctx: Pick<ExtensionContext, "sessionManager" | "ui">,
+	fork: boolean,
+): void {
+	standaloneWarningContext = {
+		appendEntry: (customType, data) => { pi.appendEntry(customType, data); },
+		sessionManager: ctx.sessionManager,
+		ui: ctx.ui,
+	};
+	if (fork) resetStandaloneWarningState(ctx);
+	else restoreStandaloneWarningState(ctx);
+}
 
 // Whoever had the old askClaude setting on lost the tool on upgrade. Warned at most once
 // per module instance, which pi's per-session reruns of the factory below share.
@@ -1504,36 +1671,58 @@ async function consumeQuery(
 				queryCtx.warnedUnplannedOverage = true;
 				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
 			}
+			// The event belongs to the account this query started under, not whichever
+			// account is active now: the switch-all listener polls every 1s, so a user
+			// can switch mid-turn and an event from the old query must not land on the
+			// new account's meter.
 			if (info?.status === "rejected") {
 				// Held so the failure Claude Code sends next can be named as a rate limit.
 				queryCtx.rateLimitRejection = info;
-				// The "rate limit reached" notice below supersedes warnings; re-arm so the next
-				// window's warnings fire even if it opens straight into allowed_warning.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
-				// resetsAt is Unix seconds, not milliseconds.
-				const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
-				// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
-				piUI?.notify(info.isUsingOverage
-					? `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — requests are now billed to Extra Usage${resetsAt ? ` until ${resetsAt}` : ""}`
-					: `Claude subscription rate limit reached (${info.rateLimitType ?? "unknown"}) — resets at ${resetsAt ?? "unknown"}`, "warning");
-			} else if (info?.status === "allowed") {
-				// Back under the threshold (window reset) — re-arm the warning dedupe.
-				queryCtx.lastRateLimitWarnStep = null;
-				queryCtx.lastRateLimitWarnThreshold = undefined;
-			} else if (info?.status === "allowed_warning") {
-				// utilization is a fraction (0..1); allowed_warning fires once it crosses surpassedThreshold.
-				const percent = Math.round((info.utilization ?? 0) * 100);
-				// The SDK emits one event per request, so only re-notify when the level
-				// rises past a new 5% step or the threshold changes.
-				const step = Math.floor(percent / 5);
-				const rose = queryCtx.lastRateLimitWarnStep === null || step > queryCtx.lastRateLimitWarnStep;
-				if (rose || info.surpassedThreshold !== queryCtx.lastRateLimitWarnThreshold) {
-					queryCtx.lastRateLimitWarnStep = step;
-					queryCtx.lastRateLimitWarnThreshold = info.surpassedThreshold;
-					piUI?.notify(`Claude rate limit warning: ${percent}% used (${info.rateLimitType ?? ""})`, "warning");
-				}
 			}
+			const eventAccount = queryCtx.account ?? getActiveAccount();
+			// A consumption-account overage event with no utilization carries no usable money
+			// data (only a reset time, sometimes): remember the reset time if there is one, and
+			// ask for a full refresh instead of publishing an empty window.
+			if (isOverageEventMissingUtilization(info)) {
+				if (typeof info.overageResetsAt === "number" && Number.isFinite(info.overageResetsAt)) {
+					rememberOverageResetsAt(eventAccount.id, info.overageResetsAt);
+					updateCachedOverageResetsAt(eventAccount.id, info.overageResetsAt);
+				}
+				requestOverageRefresh(eventAccount);
+				continue;
+			}
+			const rawSnapshot = snapshotFromClaudeRateLimitInfo(info, undefined, eventAccount.id);
+			const snapshot = rawSnapshot && { ...rawSnapshot, account: accountUsageIdentity(eventAccount) };
+			if (snapshot?.complete) setInlineUsageSnapshot(snapshot, eventAccount);
+			if (info?.status === "allowed") {
+				if (snapshot) publishProviderUsage({ version: 1, type: "snapshot", snapshot });
+				continue;
+			}
+			if (info?.status !== "allowed_warning" && info?.status !== "rejected") continue;
+
+			const utilization = typeof info.utilization === "number" && Number.isFinite(info.utilization)
+				? Math.round(info.utilization * 100)
+				: undefined;
+			// resetsAt is Unix seconds, not milliseconds.
+			const resetsAt = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString() : undefined;
+			const rateLimitType = info.rateLimitType ?? "unknown";
+			const event: Exclude<ProviderUsageEventV1, { type: "snapshot" }> = {
+				version: 1,
+				type: info.status === "rejected" ? "hard-limit" : "soft-warning",
+				provider: "claude",
+				message:
+					info.status === "rejected"
+						// isUsingOverage: the plan limit is hit but Extra Usage is serving (and billing) requests.
+						? info.isUsingOverage
+							? `Claude subscription rate limit reached (${rateLimitType}) — requests are now billed to Extra Usage${resetsAt ? ` until ${resetsAt}` : ""}`
+							: `Claude rate limited (${rateLimitType}) — resets at ${resetsAt ?? "unknown"}`
+						: utilization === undefined
+							? `Claude rate limit warning (${rateLimitType})`
+							: `Claude rate limit warning: ${utilization}% used (${rateLimitType})`,
+				...(snapshot ? { snapshot } : {}),
+			};
+			const listeners = publishProviderUsage(event);
+			if (listeners === 0 && standaloneWarningContext) notifyWithStandaloneSessionPolicy(event, standaloneWarningContext);
 			continue;
 		}
 		if (message.type === "system" && message.subtype === "init") {
@@ -1717,9 +1906,46 @@ function dropParkedQuery(c: QueryContext): void {
 	debug("provider: discarded parked query; its recorded prefix remains available for a fork");
 }
 
+/**
+ * A request that is not part of pi's conversation.
+ *
+ * Extensions that drive their own `agentLoop` get pi-ai's default stream
+ * function, which resolves the api id in pi-ai's own registry rather than in
+ * pi's model runtime — so such a call never reaches the provider registered
+ * with `pi.registerProvider`. An unresolved api id there does not merely fail
+ * the call: `agentLoop` starts the run with `void runAgentLoop(...).then(...)`
+ * and no `catch`, so the rejection escapes as an unhandled one and takes pi's
+ * process down.
+ *
+ * Such a request carries its own system prompt, its own tools and a
+ * conversation of its own that pi never recorded, so it is served as a
+ * self-contained Claude Code session: no prompt capture, no shared session, and
+ * the session it captures is deleted when it ends.
+ */
+function streamSideRequest(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+	try {
+		return streamClaudeAgentSdk(model, context, options, true);
+	} catch (err) {
+		// Setup failures are reported on the stream rather than thrown, because a throw
+		// reaches a caller that cannot handle one: `agentLoop` awaits the stream inside
+		// a promise it never catches. An `error` event resolves `result()` with a failed
+		// message instead, which the loop ends the turn on.
+		debug("side request: setup failed", err);
+		const stream = createAssistantMessageEventStream();
+		const output = newAssistantOutput(model, "", "error", errorMessage(err));
+		queueMicrotask(() => endStream(stream, { type: "error", reason: "error", error: output }));
+		return stream;
+	}
+}
+
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
- *  Two cases: tool result delivery (active query) or fresh query. */
-function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+ *  Two cases: tool result delivery (active query) or fresh query. `side` marks a
+ *  side request (streamSideRequest): it serves no pi session. */
+function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions, side = false): AssistantMessageEventStream {
+	// A side request serves no pi session: its history is its caller's, so it reads
+	// and moves no mirror, a pi rewrite must not arm it, and it imports
+	// independently like any unattributed call. Only its cwd comes from the session.
+	const servedSessionId = side ? undefined : options?.sessionId;
 	// pi hands providers a transcript (prompt/tools folded into system messages) — fold it
 	// back out to the prompt/tools fields every syncSharedSession call below assumes (issue #106).
 	const traceCallId = traceId("call");
@@ -1730,13 +1956,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// Pi's compaction, branch-summary and bug-report calls use cacheRetention:"none"
 	// in completeSummarization. Their prompts are one-off, so route them to an isolated
 	// persistSession:false CC process without session sync.
-	if (options?.cacheRetention === "none") {
+	if (!side && options?.cacheRetention === "none") {
 		debug(`provider: one-off summarizer call (cacheRetention none) routed to isolated summary, msgs=${context.messages.length}`);
 		traceEvent("route", { callId: traceCallId, route: "isolated-summary" });
 		return isolatedStreamFn(model, context, options, traceCallId);
 	}
 
-	if (options?.sessionId) noticeDroppedTurn(options.sessionId, context.messages);
+	if (servedSessionId) noticeDroppedTurn(servedSessionId, context.messages);
 
 	const stream = createAssistantMessageEventStream();
 	// Report a failure before any query exists on the stream, as pi-ai's provider
@@ -1756,15 +1982,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// that error. Taken on every call, so it never outlives this one, and checked
 	// before routing: the ending query can still look parked on the call. An aborted
 	// run fails the same way, since the rejection is what ended the query.
-	const rejected = rejectedToolCalls.get(options?.sessionId ?? null);
-	rejectedToolCalls.delete(options?.sessionId ?? null);
+	const rejected = rejectedToolCalls.get(servedSessionId ?? null);
+	rejectedToolCalls.delete(servedSessionId ?? null);
 	if (rejected && extractAllToolResults(context).some((r) => r.toolCallId === rejected.toolCallId)) {
 		return failBeforeQuery(new Error(rejected.error));
 	}
 
 	let activeQuery = activeQueryContexts.size > 0;
 	const allResults = activeQueryContexts.size > 0 ? extractAllToolResults(context) : [];
-	let resultCtx = allResults.length > 0 ? contextForToolResults(allResults, options?.sessionId ?? null) : undefined;
+	let resultCtx = allResults.length > 0 ? contextForToolResults(allResults, servedSessionId ?? null) : undefined;
 
 	// pi rewrote its history while this query sat parked at a tool boundary, so the
 	// query answers about a conversation that no longer exists. Discard it and let
@@ -1851,8 +2077,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// A fresh request replaces a parked query of this same pi session. Its
 	// synchronous progress commit happens before sync takes a state identity.
 	try {
-		if (options?.sessionId) for (const parked of [...activeQueryContexts]) {
-			if (parked.piSessionId === options.sessionId) discardRewrittenQuery(parked);
+		if (servedSessionId) for (const parked of [...activeQueryContexts]) {
+			if (parked.piSessionId === servedSessionId) discardRewrittenQuery(parked);
 		}
 	} catch (error) { return failBeforeQuery(error); }
 
@@ -1878,11 +2104,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	}
 	const systemPromptText = context.systemPrompt;
 
-	queryCtx.piSessionId = options?.sessionId ?? null;
+	queryCtx.piSessionId = servedSessionId ?? null;
 	queryCtx.resetTurnState(model);
 	claimCurrentPiStream(stream, "fresh-query", queryCtx, options);
 	activeQueryContexts.add(queryCtx);
-	let createdBeforeLaunch: { id: string; cwd: string } | undefined;
+	let createdBeforeLaunch: { id: string; cwd: string; claudeDir: string | undefined } | undefined;
 	void (async () => {
 		await waitForSessionWriter(sessionStateFor(queryCtx.piSessionId)?.ccSessionId, options?.signal);
 		if (queryCtx.discarded) return;
@@ -1890,18 +2116,24 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const traceQueryId = queryCtx.traceQueryId = traceId("query");
 
 		const cwd = sessionCwdFor(options?.sessionId);
+		// The account is captured once per turn: a switch mid-turn applies from the next one.
+		// Stamped onto the context so a rate_limit_event this query receives later is
+		// attributed to the account the query actually started under.
+		const account = getActiveAccount();
+		queryCtx.account = account;
+		const claudeDir = accountClaudeDir(account);
 		// cliModel is the actual id sent to Claude Code (may carry [1m]); model.id is the
 		// pi-registered id. Log cliModel so debug lines reflect what CC actually received.
 		const cliModel = claudeCodeModelId(model, longContextSettings);
 		// Which pi session this query serves — the attribution key for history
 		// rewrites (session_compact / session_tree) and for SessionState above.
-		const piSessionId = options?.sessionId ?? null;
+		const piSessionId = servedSessionId ?? null;
 		// Read before the consume below: with no query parked (an overflow retried
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
 		const promptDigest = createHash("sha256").update(JSON.stringify([providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest);
-		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd };
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, claudeDir);
+		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd, claudeDir };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
 		if (piSessionId) historyRewrittenBySession.delete(piSessionId);
@@ -1989,8 +2221,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
 			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
-		}, ccChildEnv(options?.env));
-		const cliDebug = makeCliDebugOptions("provider");
+		}, childEnvFor(options?.env, account));
+		const cliDebug = makeCliDebugOptions(side ? "side-request" : "provider");
 		const childProcess = new QueryProcess(cliDebug.stderr);
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 			cwd,
@@ -2018,7 +2250,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				// A user's output style is persona text written for standalone Claude Code; pi owns the persona here.
 				outputStyle: "default",
 			},
-			systemPrompt: providerSettings.systemPromptPreset
+			// A side request's prompt replaces Claude Code's preset rather than appending to
+			// it: the caller wrote a complete prompt for a single narrow job, and the coding
+			// agent preset would talk it into being a coding agent.
+			systemPrompt: providerSettings.systemPromptPreset && !side
 				? { type: "preset", preset: providerSettings.systemPromptPreset, append: systemPromptText ?? undefined }
 				: systemPromptText ?? undefined,
 			model: cliModel,
@@ -2037,7 +2272,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			spawnClaudeCodeProcess: childProcess.spawn,
 		};
 
-		debug("provider: fresh query",
+		debug(side ? "provider: fresh side request" : "provider: fresh query",
 			`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
 			`resume=${resumeSessionId?.slice(0, 8) ?? "none"} effort=${effort ?? "default"}`,
 			`promptChars=${systemPromptText?.length ?? 0} strictMcp=${strictMcpConfigEnabled} ${sessionTag(queryCtx.piSessionId)}`,
@@ -2073,6 +2308,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (!dirty && (recording.hasGaps || (syncResult.created && !recording.hasProgress))) debug(`recording: clean end left messages unrecorded ${sessionTag(piSessionId)}`);
 			if (piSessionId == null || sessionStateFor(piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
 			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest,
+				// Only a named account's directory is recorded; the launch login's is the default.
+				...(account.configDir ? { claudeDir } : {}),
 				dirtyTail: dirty || queryCtx.historyStale || recording.hasGaps };
 			setSessionStateFor(piSessionId, state);
 			expectedState = unsaved = state;
@@ -2148,7 +2385,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			traceEvent("query-end", { queryId: traceQueryId, outcome: wasAborted ? "aborted" : "error", error: errorMessage(error) });
 			if (queryCtx.turnOutput && queryCtx.currentPiStream) {
 				queryCtx.turnOutput.stopReason = wasAborted ? "aborted" : "error";
-				queryCtx.turnOutput.errorMessage ??= errorMessage(error);
+				if (queryCtx.turnOutput.errorMessage === undefined) {
+					const text = errorMessage(error);
+					queryCtx.turnOutput.errorMessage = signedOutText(text, account) ?? text;
+				}
 				endCurrentPiStream(queryCtx, { type: "error", reason: wasAborted ? "aborted" : "error", error: queryCtx.turnOutput });
 			}
 		};
@@ -2201,13 +2441,14 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				stopWriting();
 				try { await persistRecording(); }
 				finally {
-					if (syncResult.created && !recording.hasProgress) deleteSession(syncResult.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+					// The session built for a side request is scoped to that request, however it ended.
+					if (side || (syncResult.created && !recording.hasProgress)) deleteSession(syncResult.targetSessionId, cwd, claudeDir);
 					releaseWriter();
 				}
 			});
 
 	})().catch((error) => {
-		if (createdBeforeLaunch) deleteSession(createdBeforeLaunch.id, createdBeforeLaunch.cwd, process.env.CLAUDE_CONFIG_DIR);
+		if (createdBeforeLaunch) deleteSession(createdBeforeLaunch.id, createdBeforeLaunch.cwd, createdBeforeLaunch.claudeDir);
 		queryCtx.promptStream?.fail(error instanceof Error ? error : new Error(errorMessage(error)));
 		queryCtx.promptStream = null;
 		if (queryCtx.discarded) return;
@@ -2219,9 +2460,165 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	return stream;
 }
 
+// --- Account usage refresh ---
+
+type UsageControlQuery = {
+	usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(options?: { skipBehaviors?: boolean }): Promise<unknown>;
+	close(): void;
+};
+
+type UsageRefreshDependencies = {
+	query(input: Parameters<typeof query>[0]): UsageControlQuery;
+	cwd: string;
+	env: Record<string, string | undefined>;
+	provider: NonNullable<Config["provider"]>;
+};
+
+type ClaudeUsageAdapterOwner = {
+	dependencies?: UsageRefreshDependencies;
+	ready: Promise<UsageRefreshDependencies>;
+	resolveReady(dependencies: UsageRefreshDependencies): void;
+};
+
+let claudeUsageAdapterOwner: ClaudeUsageAdapterOwner | undefined;
+let usageControlQuery: UsageRefreshDependencies["query"] = query;
+
+function createClaudeUsageAdapterOwner(): ClaudeUsageAdapterOwner {
+	let resolveReady!: (dependencies: UsageRefreshDependencies) => void;
+	const owner: ClaudeUsageAdapterOwner = {
+		ready: new Promise((resolve) => { resolveReady = resolve; }),
+		resolveReady,
+	};
+	claudeUsageAdapterOwner = owner;
+	return owner;
+}
+
+function bindClaudeUsageAdapterOwner(owner: ClaudeUsageAdapterOwner, ctx: Pick<ExtensionContext, "cwd" | "sessionManager">): void {
+	if (claudeUsageAdapterOwner !== owner) return;
+	const sessionId = ctx.sessionManager?.getSessionId?.();
+	// ExtensionContext always supplies cwd; the fallback keeps legacy minimal
+	// test doubles from failing before they reach the behavior they exercise.
+	const cwd = ctx.cwd ?? process.cwd();
+	const dependencies: UsageRefreshDependencies = {
+		query: usageControlQuery,
+		cwd,
+		env: stampedChildEnv(process.env, sessionId),
+		provider: { ...(loadConfig().provider ?? {}) },
+	};
+	owner.dependencies = dependencies;
+	owner.resolveReady(dependencies);
+}
+
+function clearClaudeUsageAdapterOwner(owner: ClaudeUsageAdapterOwner): void {
+	if (claudeUsageAdapterOwner !== owner) return;
+	owner.dependencies = undefined;
+	claudeUsageAdapterOwner = undefined;
+}
+
+function setUsageControlQueryForTest(factory?: UsageRefreshDependencies["query"]): void {
+	usageControlQuery = factory ?? query;
+}
+
+async function* emptyUsagePrompt(): AsyncGenerator<never, void, unknown> {
+	// Account refresh uses the control protocol only. Yielding even one message
+	// would turn this into a model request and consume completion tokens.
+}
+
+/** Fetch subscription windows over the SDK control channel without creating a
+ * model turn. The injectable dependencies are only for contract tests. */
+async function refreshClaudeUsage(
+	options: Parameters<ProviderUsageAdapterV1["refresh"]>[0],
+	injected?: UsageRefreshDependencies,
+	owner = claudeUsageAdapterOwner,
+	forAccount?: Account,
+) {
+	const abortController = new AbortController();
+	const timeoutMs = Math.max(0, options.timeoutMs);
+	let removeAbortRejection: (() => void) | undefined;
+	const aborted = new Promise<never>((_resolve, reject) => {
+		const onAbort = () => {
+			const reason = abortController.signal.reason;
+			reject(reason instanceof Error ? reason : new Error("Claude usage refresh aborted."));
+		};
+		abortController.signal.addEventListener("abort", onAbort, { once: true });
+		removeAbortRejection = () => abortController.signal.removeEventListener("abort", onAbort);
+	});
+	const timeout = setTimeout(() => {
+		abortController.abort(new Error(`Claude usage refresh timeout after ${timeoutMs}ms.`));
+	}, timeoutMs);
+	const onCallerAbort = () => abortController.abort(options.signal?.reason);
+	if (options.signal?.aborted) onCallerAbort();
+	else options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+	let sdkQuery: UsageControlQuery | undefined;
+	try {
+		if (abortController.signal.aborted) {
+			throw abortController.signal.reason instanceof Error
+				? abortController.signal.reason
+				: new Error("Claude usage refresh aborted.");
+		}
+		if (!injected && !owner) throw new Error("Claude usage refresh is not bound to a session.");
+		const dependencies = injected ?? owner?.dependencies ?? await Promise.race([owner!.ready, aborted]);
+		if (abortController.signal.aborted) {
+			throw abortController.signal.reason instanceof Error
+				? abortController.signal.reason
+				: new Error("Claude usage refresh aborted.");
+		}
+		const strictMcpConfig = dependencies.provider.strictMcpConfig !== false;
+		const claudeExecutable = dependencies.provider.pathToClaudeCodeExecutable;
+		// Captured once: used both for the child env below and to stamp the
+		// snapshot this refresh returns, so the two never disagree about whose
+		// numbers these are even if a switch lands mid-refresh. forAccount lets an
+		// overage-triggered refresh target the query's account even if it is no
+		// longer the active one.
+		const account = forAccount ?? getActiveAccount();
+		// The environment was captured at session start; the account can have
+		// changed since, so apply the active one at each refresh. Then drop
+		// CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: with it set, Claude Code's usage
+		// control returns `rate_limits: null` instead of real data (verified live).
+		const childEnv: Record<string, string | undefined> = { ...accountEnv(dependencies.env, account) };
+		delete childEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
+		sdkQuery = dependencies.query({
+			prompt: emptyUsagePrompt(),
+			options: {
+				cwd: dependencies.cwd,
+				env: childEnv,
+				abortController,
+				tools: [],
+				strictMcpConfig,
+				skills: [],
+				persistSession: false,
+				permissionMode: "bypassPermissions",
+				settings: {
+					...claudeCodeSettings(dependencies.provider),
+					claudeMdExcludes: CLAUDE_MD_EXCLUDES,
+					includeGitInstructions: false,
+				},
+				...(strictMcpConfig ? { extraArgs: { "strict-mcp-config": null } } : {}),
+				...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
+				...makeCliDebugOptions("usage-refresh"),
+			},
+		});
+
+		const payload = await Promise.race([
+			sdkQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }),
+			aborted,
+		]);
+		return { ...snapshotFromClaudeUsage(payload, undefined, account.id), account: accountUsageIdentity(account) };
+	} finally {
+		clearTimeout(timeout);
+		options.signal?.removeEventListener("abort", onCallerAbort);
+		removeAbortRejection?.();
+		try { sdkQuery?.close(); } catch {}
+	}
+}
+
 // --- Extension registration ---
 
 export default function (pi: ExtensionAPI) {
+	// First, so the bridge's own handlers are registered after it: some unit-test
+	// hosts keep only the last handler per event.
+	registerAccounts(pi);
 	const config = loadConfig();
 	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
 	debug("loadConfig:", JSON.stringify(config));
@@ -2242,6 +2639,30 @@ export default function (pi: ExtensionAPI) {
 		console.error("claude-bridge: no models available from pi-ai's anthropic catalog — update @earendil-works/pi-ai (requires >=1.5.1)");
 	}
 
+	let ownsUsageAdapter = false;
+	let ownedUsageAdapterOwner: ClaudeUsageAdapterOwner | undefined;
+	const ensureUsageAdapter = () => {
+		if (unregisterClaudeUsageAdapter) return;
+		const owner = createClaudeUsageAdapterOwner();
+		unregisterClaudeUsageAdapter = registerClaudeUsageAdapter(
+			(options) => {
+				const cached = cachedUsageForActiveAccount();
+				return cached !== undefined ? Promise.resolve(cached) : refreshClaudeUsage(options, undefined, owner);
+			},
+			() => accountUsageIdentity(getActiveAccount()),
+		);
+		ownedUsageAdapterOwner = owner;
+		ownsUsageAdapter = true;
+	};
+	ensureUsageAdapter();
+	// Every account change in this process (switchTo, a switch-all notice, session restore) should
+	// refresh the meter for the account just switched to, not leave it showing the old one's numbers
+	// until the next poll or turn. Only the adapter owner refreshes: a non-owning in-process child
+	// session shares this module but must not duplicate the owner's refresh.
+	const unsubscribeActiveAccountChange = subscribeActiveAccountChange((account) => {
+		if (ownsUsageAdapter) trackUsageRefresh(account.id, refreshAndPublishUsageForAccount(account));
+	});
+
 	// Pi session lifecycle events: drop the stream registration
 	const clearSession = (event: string) => {
 		// Mirrors and rewrite marks stay: each is keyed by its own pi session id,
@@ -2257,9 +2678,25 @@ export default function (pi: ExtensionAPI) {
 			g[ACTIVE_STREAM_SIMPLE_KEY] = undefined;
 		}
 	};
+	let ownsStandaloneWarningSession = false;
 	pi.on("session_start", (event, ctx) => {
 		piUI = ctx.ui;
 		rememberSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
+		// The factory that registered the singleton adapter owns its session state.
+		// Later in-process child factories share this module but cannot rebind it.
+		if (ownsUsageAdapter && ownedUsageAdapterOwner) {
+			bindClaudeUsageAdapterOwner(ownedUsageAdapterOwner, ctx);
+			beginStandaloneWarningSession(pi, ctx, event.reason === "fork");
+			ownsStandaloneWarningSession = true;
+		}
+		// Capture the top-level session id for AGENT_SESSION_ID stamping (see
+		// stampedChildEnv): "new", "resume" and "fork" each mint a new top-level id,
+		// while a later "startup" is an in-process child session and must not
+		// overwrite the id the top-level session already holds.
+		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork" || topLevelPiSessionId === undefined) {
+			const sessionId = ctx.sessionManager?.getSessionId?.();
+			if (sessionId) topLevelPiSessionId = sessionId;
+		}
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);
 		}
@@ -2290,6 +2727,25 @@ export default function (pi: ExtensionAPI) {
 		forgetSessionCwd(ctx.sessionManager.getSessionId());
 		closeSessionQueries(ctx.sessionManager.getSessionId());
 		clearSession("session_shutdown");
+		if (ownsStandaloneWarningSession) {
+			standaloneWarningContext = null;
+			ownsStandaloneWarningSession = false;
+		}
+		if (ownsUsageAdapter) {
+			unregisterClaudeUsageAdapter?.();
+			unregisterClaudeUsageAdapter = undefined;
+			if (ownedUsageAdapterOwner) clearClaudeUsageAdapterOwner(ownedUsageAdapterOwner);
+			ownedUsageAdapterOwner = undefined;
+			ownsUsageAdapter = false;
+		}
+		unsubscribeActiveAccountChange();
+		// Not in clearSession: that also runs on session_start, and a live session
+		// still needs to be able to serve side requests.
+		if (registeredApiProvider) {
+			unregisterApiProviders(API_PROVIDER_SOURCE_ID);
+			registeredApiProvider = false;
+			debug("side request: unregistered api provider");
+		}
 	});
 
 	// Pi and summary extensions own compaction and branch summaries; native calls use the
@@ -2375,5 +2831,27 @@ export default function (pi: ExtensionAPI) {
 			debug(`provider: registry lacks ${PROVIDER_ID}, registering (module=${moduleInstanceId})`);
 			pi.registerProvider(PROVIDER_ID, providerConfig);
 		});
+	}
+
+	// pi's model runtime is not the only route to a bridge model. An extension that
+	// drives its own agentLoop is served by pi-ai's default stream function, which
+	// resolves the api id against pi-ai's own registry and never sees what
+	// pi.registerProvider registered. So register there too, or such a call throws
+	// where nothing catches it.
+	//
+	// First instance wins, as above: an in-flight side request delivers its tool
+	// results back through the module instance that started it. /reload needs no
+	// coordination — pi calls resetApiProviders() between shutdown and reactivation.
+	if (!getApiProvider(PROVIDER_ID)) {
+		registerApiProvider({
+			api: PROVIDER_ID,
+			// Cast: both entry points take SimpleStreamOptions, and a side request has no
+			// use for the rich `stream` contract — pi's own provider composer likewise
+			// routes `stream` to an extension's streamSimple.
+			stream: streamSideRequest as any,
+			streamSimple: streamSideRequest as any,
+		}, API_PROVIDER_SOURCE_ID);
+		registeredApiProvider = true;
+		debug(`side request: registered api provider (module=${moduleInstanceId})`);
 	}
 }

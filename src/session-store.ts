@@ -69,6 +69,8 @@ export function loadSessionState(piSessionId: string, onReject: (message: string
 		uuids: stored.uuids as (string | null)[],
 		cuttable: stored.cuttable as boolean[],
 		dirtyTail: true,
+		// Optional: absent for a session recorded under the launch login.
+		...(typeof stored.claudeDir === "string" && stored.claudeDir !== "" ? { claudeDir: stored.claudeDir } : {}),
 	};
 }
 
@@ -91,6 +93,7 @@ export function saveSessionState(piSessionId: string, state: SessionState): void
 		digests: state.digests,
 		uuids: state.uuids,
 		cuttable: state.cuttable,
+		...(state.claudeDir ? { claudeDir: state.claudeDir } : {}),
 	});
 	writeFileSync(tempPath, contents, { flag: "wx", mode: 0o600 });
 	chmodSync(tempPath, 0o600);
