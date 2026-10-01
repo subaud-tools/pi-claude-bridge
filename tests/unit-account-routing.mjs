@@ -10,22 +10,28 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSession, openSession } from "cc-session-io";
+import { stateFor } from "./lib/session-state.mjs";
 
 const { __test } = await import("../src/index.js");
 const acc = await import("../src/accounts.js");
 
 const temp = (prefix) => mkdtempSync(join(tmpdir(), prefix));
 const history = () => [
-	{ role: "user", content: "Hi", timestamp: Date.now() },
-	{ role: "assistant", content: [{ type: "text", text: "Hello." }], timestamp: Date.now() },
-	{ role: "user", content: "Next", timestamp: Date.now() },
+	{ role: "user", content: "Hi", timestamp: 1 },
+	{ role: "assistant", content: [{ type: "text", text: "Hello." }], provider: "claude-bridge", timestamp: 1 },
+	{ role: "user", content: "Next", timestamp: 1 },
 ];
+const PI = "pi-account-routing";
+// Upstream's sync signature: (messages, cwd, toolNames, model, piSessionId, traceCallId, promptDigest, claudeDir).
+const sync = (cwd, claudeDir) => __test.syncSharedSession(history(), cwd, new Map(), "", PI, undefined, "", claudeDir);
 
+/** A session recorded under claudeDir, registered as the pi session's mirror. */
 function seed(cwd, claudeDir) {
 	const sessionId = randomUUID();
 	const s = createSession({ sessionId, projectPath: cwd, claudeDir });
-	s.importMessages([{ role: "user", content: "Hi" }, { role: "assistant", content: [{ type: "text", text: "Hello." }] }]);
+	const state = stateFor(s, history().slice(0, 2), "", { claudeDir });
 	s.save();
+	__test.setSharedSession(PI, state);
 	return sessionId;
 }
 
@@ -39,8 +45,9 @@ describe("session placement follows the account", () => {
 		const cwd = temp("route-cwd-"), dirA = temp("route-a-");
 		try {
 			const sessionId = seed(cwd, dirA);
-			__test.setSharedSession(null, { sessionId, cursor: 2, cwd, claudeDir: dirA });
-			assert.equal(__test.syncSharedSession(history(), cwd, undefined, undefined, null, dirA).sessionId, sessionId);
+			const result = sync(cwd, dirA);
+			assert.equal(result.sessionId, sessionId);
+			assert.equal(result.created, false, "resumed, not rebuilt");
 		} finally { rmSync(cwd, { recursive: true, force: true }); rmSync(dirA, { recursive: true, force: true }); }
 	});
 
@@ -48,11 +55,11 @@ describe("session placement follows the account", () => {
 		const cwd = temp("route-cwd-"), dirA = temp("route-a-"), dirB = temp("route-b-");
 		try {
 			const sessionId = seed(cwd, dirA);
-			__test.setSharedSession(null, { sessionId, cursor: 2, cwd, claudeDir: dirA });
-			const result = __test.syncSharedSession(history(), cwd, undefined, undefined, null, dirB);
+			const result = sync(cwd, dirB);
 			assert.ok(result.sessionId, "rebuilds from pi's history");
 			assert.notEqual(result.sessionId, sessionId, "a new id: the old one belongs to the other folder");
-			assert.equal(__test.getSharedSession().claudeDir, dirB);
+			// The mirror moves when the query commits (upstream), not in sync: the
+			// new session's file is what shows the folder it was built in.
 			const rebuilt = openSession({ sessionId: result.sessionId, projectPath: cwd, claudeDir: dirB });
 			assert.deepEqual(rebuilt.messages.map((m) => m.type), ["user", "assistant"]);
 			assert.equal(openSession({ sessionId, projectPath: cwd, claudeDir: dirA }).messages.length, 2, "old file untouched");
@@ -63,11 +70,10 @@ describe("session placement follows the account", () => {
 		const cwd = temp("route-cwd-"), dirA = temp("route-a-"), dirB = temp("route-b-");
 		try {
 			const sessionId = seed(cwd, dirA);
-			__test.setSharedSession(null, { sessionId, cursor: 2, cwd, claudeDir: dirA });
 			acc.setActiveAccount({ id: "b1", name: "b", configDir: dirB });
-			const result = __test.syncSharedSession(history(), cwd);
+			const result = sync(cwd);
 			assert.notEqual(result.sessionId, sessionId);
-			assert.equal(__test.getSharedSession().claudeDir, dirB);
+			assert.equal(openSession({ sessionId: result.sessionId, projectPath: cwd, claudeDir: dirB }).messages.length, 2);
 		} finally { for (const d of [cwd, dirA, dirB]) rmSync(d, { recursive: true, force: true }); }
 	});
 
@@ -75,7 +81,8 @@ describe("session placement follows the account", () => {
 		const cwd = temp("route-cwd-"), dirB = temp("route-b-");
 		try {
 			acc.setActiveAccount({ id: "b1", name: "b", configDir: dirB });
-			const id = __test.buildSideRequestSession(history().slice(0, 2), cwd);
+			// A side request syncs with no pi session id (see unit-side-request.mjs).
+			const id = __test.syncSharedSession(history(), cwd, new Map(), "", null, undefined, "").sessionId;
 			assert.equal(openSession({ sessionId: id, projectPath: cwd, claudeDir: dirB }).messages.length, 2);
 		} finally { for (const d of [cwd, dirB]) rmSync(d, { recursive: true, force: true }); }
 	});
@@ -125,5 +132,45 @@ describe("usage meter follows the account", () => {
 		assert.equal(__test.cachedUsageForActiveAccount(), undefined, "after a switch: refresh instead");
 		acc.setActiveAccount(acc.LAUNCH_ACCOUNT);
 		assert.equal(__test.cachedUsageForActiveAccount(), snapshot, "back on the first account: its snapshot again");
+	});
+
+	it("a rate_limit_event is attributed to the account the query started under, not whichever is active when it arrives", async () => {
+		const { QueryContext } = await import("../src/query-state.js");
+		const accountA = { id: "a1", name: "a", configDir: "/tmp/accounts/a1" };
+		const accountB = { id: "b1", name: "b", configDir: "/tmp/accounts/b1" };
+		acc.setActiveAccount(accountA);
+		const c = new QueryContext();
+		c.currentPiStream = { push() {}, end() {} };
+		c.resetTurnState({ api: "claude-bridge", provider: "claude-bridge", id: "claude-fable-5-1" });
+		c.account = accountA; // what the provider path stamps at query start
+
+		// The query is mid-flight when the user switches to B.
+		acc.setActiveAccount(accountB);
+
+		async function* sdkMessages() {
+			yield {
+				type: "rate_limit_event",
+				rate_limit_info: {
+					status: "allowed",
+					isUsingOverage: false,
+					rateLimitType: "five_hour",
+					unifiedWindows: { five_hour: { utilization: 0.5, resetsAt: 1_800_000_000 } },
+				},
+			};
+		}
+		await __test.consumeQuery(
+			sdkMessages(),
+			new Map(),
+			{ api: "claude-bridge", provider: "claude-bridge", id: "claude-fable-5-1" },
+			() => false,
+			c,
+		);
+
+		// B is active now, so B's meter must not see A's snapshot.
+		assert.equal(__test.cachedUsageForActiveAccount(), undefined);
+		acc.setActiveAccount(accountA);
+		const snapshot = __test.cachedUsageForActiveAccount();
+		assert.ok(snapshot, "A's snapshot is cached under A");
+		assert.equal(snapshot.account.id, accountA.id);
 	});
 });
