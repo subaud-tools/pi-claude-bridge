@@ -53,6 +53,11 @@ describe("session state persistence", () => {
 		assert.equal(statSync(file).mode & 0o777, 0o600);
 	});
 
+	it("keeps the recorded tools across a restart", () => {
+		saveSessionState("tools", { ...state, toolsDigest: "t1" });
+		assert.deepEqual(loadSessionState("tools", assert.fail), { ...state, toolsDigest: "t1", dirtyTail: true });
+	});
+
 	it("accepts intentional null-uuid omissions and returns null for a missing file", () => {
 		assert.equal(loadSessionState("missing", assert.fail), null);
 		saveSessionState("omission", { ...state, uuids: [null, "u2"], cuttable: [false, true] });
