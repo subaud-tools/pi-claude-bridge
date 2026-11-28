@@ -1,4 +1,4 @@
-import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage, toToolDeclaration } from "@earendil-works/pi-ai";
 import { getApiProvider, getModels, registerApiProvider, unregisterApiProviders } from "@earendil-works/pi-ai/compat";
 import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
@@ -611,6 +611,11 @@ interface SyncResult {
 	recorded: Recording;
 	/** Identity token, retained until progress/completion commits this query. */
 	state: SessionState | null;
+	/** The tools digest the target conversation's snapshot holds, for the commit to
+	 *  record: this query's on a full import or clean start (CC records a new
+	 *  snapshot), the previous state's (possibly absent) on a path that keeps CC's
+	 *  conversation and its snapshot (reuse, fork, prefix-write). */
+	toolsDigest: string | undefined;
 }
 
 // Children that are stopping or finishing, registered before their state is
@@ -689,9 +694,21 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void 
 	debug(`${label}: account=${getActiveAccount().name} claudeDir=${accountClaudeDir(getActiveAccount()) ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
 }
 
+/** Digest of the tools handed to Claude, compared on whole declarations (name,
+ *  description, schema) the way pi-ai's declarationsEqual does, in any order. CC
+ *  records them in the session's prompt snapshot and replays that on every resume. */
+function toolsDigest(tools: readonly Tool[]): string {
+	const declarations = tools.map((tool) => JSON.stringify(toToolDeclaration(tool))).sort();
+	return createHash("sha256").update(JSON.stringify(declarations)).digest("hex");
+}
+
 // Compare pi's values, then retain CC's own records up to the last valid cut.
 // `promptDigest` hashes the provider's whole system prompt plus the preset setting; a
 // change takes a full import, the only path on which CC records a new one.
+// `tools` (the tools handed to Claude) likewise: a changed declaration takes a full
+// import, since CC keeps the tools it recorded on resume. A state recorded before
+// the bridge tracked tools has unknown tools in its snapshot, so it is imported once
+// too (tools-unrecorded); a call that passes no tools counts as matching.
 function syncSharedSession(
 	messages: Context["messages"],
 	cwd: string,
@@ -702,6 +719,7 @@ function syncSharedSession(
 	promptDigest: string,
 	inlinePrompt?: string | PromptBlock[],
 	claudeDir: string | undefined = accountClaudeDir(getActiveAccount()),
+	tools?: readonly Tool[],
 ): SyncResult {
 	let state = sessionStateFor(piSessionId);
 	const before = state;
@@ -731,7 +749,10 @@ function syncSharedSession(
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
 	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
-	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
+	const toolsUnrecorded = Boolean(state && tools && !state.toolsDigest);
+	const toolsChanged = toolsUnrecorded || Boolean(state?.toolsDigest && tools && state.toolsDigest !== toolsDigest(tools));
+	if (toolsChanged) debug(`sync: ${toolsUnrecorded ? "tools Claude Code recorded are unknown" : "tools changed since Claude Code recorded them"}; importing pi history ${sessionTag(piSessionId)}`);
+	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged || toolsChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
 	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || m.content.length > 0);
@@ -741,7 +762,7 @@ function syncSharedSession(
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
 	if (writeInlinePrefix) row = compared.cutCount ? 7 : 5;
 	const reason = writeInlinePrefix ? "inline-prompt" : piSessionId == null ? "unattributed-history" : accountChanged ? "account-changed" : missingFile ? "missing-transcript" : !state ? "no-state"
-		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
+		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : toolsUnrecorded ? "tools-unrecorded" : toolsChanged ? "tools-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
@@ -752,9 +773,10 @@ function syncSharedSession(
 		});
 		debug(`syncResult: path=${path} sessionId=${after} from=${before?.ccSessionId ?? "none"} priors=${priors.length} commonPrefix=${compared.commonPrefix} cutCount=${compared.cutCount} row=${row} ${sessionTag(piSessionId)}`);
 	};
+	const kept = state?.toolsDigest;
 	if (row === 4) {
 		decision("reuse", state!.ccSessionId);
-		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state };
+		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state, toolsDigest: kept };
 	}
 	if (state) traceSnapshot({ callId: traceCallId, ccSession: state.ccSessionId, cwd: state.cwd, reason: "rebuild-rotate", writer: "no-known-writer" }, true);
 	const session = createSession({ projectPath: cwd, claudeDir, model: modelId });
@@ -768,7 +790,7 @@ function syncSharedSession(
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
 			decision("fork", targetSessionId);
-			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
+			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state, toolsDigest: kept };
 		}
 		const rest = priors.slice(compared.cutCount);
 		const replaced = transcript.slice(cut.index + 1);
@@ -808,7 +830,8 @@ function syncSharedSession(
 	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
 	// The identity token is the mirror still registered: after an account switch that
 	// is the other account's state, which this query's first commit replaces.
-	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, state: accountChanged ? before : state };
+	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, ...(inlinePromptUuid ? { inlinePromptUuid } : {}), recorded, state: accountChanged ? before : state,
+		toolsDigest: row === 7 ? kept : tools ? toolsDigest(tools) : undefined };
 }
 
 // The SDK's query(), or a test double (see setQuery).
@@ -873,6 +896,7 @@ export const __test = {
 	effortForReasoning,
 	thinkingForReasoning,
 	syncSharedSession,
+	toolsDigest,
 	extractUserPromptBlocks,
 	consumeQuery,
 	finalizeCurrentStream,
@@ -2191,7 +2215,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// alternate binary keeps the stdin path; it may not support this contract.
 		const prompt = promptBlocks ?? promptText;
 		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt, claudeDir);
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, inlinePrompt, claudeDir, mcpTools);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd, claudeDir };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
@@ -2360,6 +2384,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (!dirty && (recording.hasGaps || (syncResult.created && !recording.hasProgress))) debug(`recording: clean end left messages unrecorded ${sessionTag(piSessionId)}`);
 			if (piSessionId == null || sessionStateFor(piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
 			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest,
+				// The tools CC's snapshot holds, not this query's: a kept snapshot keeps its own.
+				...(syncResult.toolsDigest ? { toolsDigest: syncResult.toolsDigest } : {}),
 				// Only a named account's directory is recorded; the launch login's is the default.
 				...(account.configDir ? { claudeDir } : {}),
 				dirtyTail: dirty || queryCtx.historyStale || recording.hasGaps };

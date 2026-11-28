@@ -72,10 +72,10 @@ after(async () => {
 function writeConfig(providerConfig) {
 	writeFileSync(join(agentDir, "claude-bridge.json"), JSON.stringify({ provider: providerConfig }));
 }
-async function startTurn(sessionId, messages) {
+async function startTurn(sessionId, messages, tools = []) {
 	const ctx = { cwd, mode: "tui", ui: { notify: () => {} }, sessionManager: { getSessionId: () => sessionId }, modelRegistry: { getProvider: () => true }, getAllTools: () => [] };
 	for (const fn of handlers.session_start) fn({}, ctx);
-	const output = await provider.streamSimple(model(), { messages, tools: [] }, { sessionId }).result();
+	const output = await provider.streamSimple(model(), { messages: tools.length ? [{ ...messages[0], toolsAdded: tools }, ...messages.slice(1)] : messages }, { sessionId }).result();
 	assert.equal(output.stopReason, "stop", output.errorMessage);
 	return output;
 }
@@ -124,4 +124,26 @@ it("switching the preset changes the digest and re-imports the session", { timeo
 	assert.notEqual(switched.ccSessionId, first.ccSessionId, "a changed prompt takes a full import into a new CC session");
 	assert.equal(launches.at(-1).forkSession, undefined, "a prompt change is a full import, not a fork");
 	assert.equal(launches.at(-1).resume, switched.ccSessionId, "the full import resumes the new CC session");
+});
+it("records the tools of the snapshot Claude Code holds", { timeout: 120_000 }, async () => {
+	writeConfig({});
+	activate();
+	__test.resetSharedSession();
+	const toolsB = [{ name: "move", description: "move a plan", parameters: { type: "object", properties: { batch: { type: "string" } } } }];
+	const history = [head({ cwd }), user("one")];
+	await startTurn("sp-tools", history);
+	// A state saved before the bridge tracked tools: its snapshot's tools are unknown.
+	const { toolsDigest: _, ...legacy } = __test.getSharedSession("sp-tools");
+	__test.setSharedSession("sp-tools", legacy);
+	const two = [...history, say("ACK"), user("two")];
+	await startTurn("sp-tools", two, toolsB);
+	const imported = __test.getSharedSession("sp-tools");
+	assert.notEqual(imported.ccSessionId, legacy.ccSessionId, "a legacy state is imported once");
+	assert.equal(launches.at(-1).forkSession, undefined, "a full import, not a fork");
+	assert.equal(imported.toolsDigest, __test.toolsDigest(toolsB), "the new snapshot holds B's tools");
+	// The same tools resume it, and the saved state keeps the snapshot's digest.
+	await startTurn("sp-tools", [...two, say("ACK"), user("three")], toolsB);
+	const reused = __test.getSharedSession("sp-tools");
+	assert.equal(reused.ccSessionId, imported.ccSessionId);
+	assert.equal(reused.toolsDigest, imported.toolsDigest);
 });
