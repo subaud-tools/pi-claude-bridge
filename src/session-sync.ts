@@ -21,7 +21,8 @@ export interface SessionState extends Recording {
 	promptDigest: string;
 	/** Digest of the tool declarations CC recorded for this session, which it also
 	 *  replays on every resume until a full import (toolsDigest in index.ts).
-	 *  Absent on a state recorded before the bridge tracked tools: treated as matching. */
+	 *  Absent on a state recorded before the bridge tracked tools: its snapshot's tools
+	 *  are unknown, so the next query that passes tools imports afresh and records them. */
 	toolsDigest?: string;
 	dirtyTail: boolean;
 	/** The Claude Code config directory this session's file lives under

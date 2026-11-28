@@ -599,6 +599,11 @@ interface SyncResult {
 	recorded: Recording;
 	/** Identity token, retained until progress/completion commits this query. */
 	state: SessionState | null;
+	/** The tools digest the target conversation's snapshot holds, for the commit to
+	 *  record: this query's on a full import or clean start (CC records a new
+	 *  snapshot), the previous state's (possibly absent) on a path that keeps CC's
+	 *  conversation and its snapshot (reuse, fork, prefix-write). */
+	toolsDigest: string | undefined;
 }
 
 // Children that are stopping or finishing, registered before their state is
@@ -690,7 +695,8 @@ function toolsDigest(tools: readonly Tool[]): string {
 // change takes a full import, the only path on which CC records a new one.
 // `tools` (the tools handed to Claude) likewise: a changed declaration takes a full
 // import, since CC keeps the tools it recorded on resume. A state recorded before
-// the bridge tracked tools, or a call that passes none, counts as matching.
+// the bridge tracked tools has unknown tools in its snapshot, so it is imported once
+// too (tools-unrecorded); a call that passes no tools counts as matching.
 function syncSharedSession(
 	messages: Context["messages"],
 	cwd: string,
@@ -730,13 +736,14 @@ function syncSharedSession(
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
 	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
-	const toolsChanged = Boolean(state?.toolsDigest && tools && state.toolsDigest !== toolsDigest(tools));
-	if (toolsChanged) debug(`sync: tools changed since Claude Code recorded them; importing pi history ${sessionTag(piSessionId)}`);
+	const toolsUnrecorded = Boolean(state && tools && !state.toolsDigest);
+	const toolsChanged = toolsUnrecorded || Boolean(state?.toolsDigest && tools && state.toolsDigest !== toolsDigest(tools));
+	if (toolsChanged) debug(`sync: ${toolsUnrecorded ? "tools Claude Code recorded are unknown" : "tools changed since Claude Code recorded them"}; importing pi history ${sessionTag(piSessionId)}`);
 	const row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged || toolsChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
 	const reason = piSessionId == null ? "unattributed-history" : accountChanged ? "account-changed" : missingFile ? "missing-transcript" : !state ? "no-state"
-		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : toolsChanged ? "tools-changed" : cwdChanged ? "cwd-changed"
+		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : toolsUnrecorded ? "tools-unrecorded" : toolsChanged ? "tools-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
@@ -747,9 +754,10 @@ function syncSharedSession(
 		});
 		debug(`syncResult: path=${path} sessionId=${after} from=${before?.ccSessionId ?? "none"} priors=${priors.length} commonPrefix=${compared.commonPrefix} cutCount=${compared.cutCount} row=${row} ${sessionTag(piSessionId)}`);
 	};
+	const kept = state?.toolsDigest;
 	if (row === 4) {
 		decision("reuse", state!.ccSessionId);
-		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state };
+		return { sessionId: state!.ccSessionId, targetSessionId: state!.ccSessionId, created: false, recorded: copyRecording(state!), state, toolsDigest: kept };
 	}
 	if (state) traceSnapshot({ callId: traceCallId, ccSession: state.ccSessionId, cwd: state.cwd, reason: "rebuild-rotate", writer: "no-known-writer" }, true);
 	const session = createSession({ projectPath: cwd, claudeDir, model: modelId });
@@ -762,7 +770,7 @@ function syncSharedSession(
 		recorded = prefixRecording(state!, compared.cutCount);
 		if (row === 6) {
 			decision("fork", targetSessionId);
-			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state };
+			return { sessionId: state!.ccSessionId, targetSessionId, created: true, forkAt: cut.uuid, recorded, state, toolsDigest: kept };
 		}
 		const rest = priors.slice(compared.cutCount);
 		const replaced = transcript.slice(cut.index + 1);
@@ -792,7 +800,8 @@ function syncSharedSession(
 	debugSessionPaths(targetSessionId.slice(0, 8), cwd, session.jsonlPath);
 	// The identity token is the mirror still registered: after an account switch that
 	// is the other account's state, which this query's first commit replaces.
-	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, recorded, state: accountChanged ? before : state };
+	return { sessionId: records ? targetSessionId : null, targetSessionId, created: true, recorded, state: accountChanged ? before : state,
+		toolsDigest: row === 7 ? kept : tools ? toolsDigest(tools) : undefined };
 }
 
 // The SDK's query(), or a test double (see setQuery).
@@ -2147,7 +2156,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
 		const promptDigest = createHash("sha256").update(JSON.stringify([providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
-		const queryToolsDigest = toolsDigest(mcpTools);
 		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, claudeDir, mcpTools);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd, claudeDir };
 		// This query starts from the history pi has now: consume this session's
@@ -2323,7 +2331,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// Costs the next turn a prefix-write; diag/audit-cache.mjs fails on it.
 			if (!dirty && (recording.hasGaps || (syncResult.created && !recording.hasProgress))) debug(`recording: clean end left messages unrecorded ${sessionTag(piSessionId)}`);
 			if (piSessionId == null || sessionStateFor(piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
-			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest, toolsDigest: queryToolsDigest,
+			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest,
+				// The tools CC's snapshot holds, not this query's: a kept snapshot keeps its own.
+				...(syncResult.toolsDigest ? { toolsDigest: syncResult.toolsDigest } : {}),
 				// Only a named account's directory is recorded; the launch login's is the default.
 				...(account.configDir ? { claudeDir } : {}),
 				dirtyTail: dirty || queryCtx.historyStale || recording.hasGaps };

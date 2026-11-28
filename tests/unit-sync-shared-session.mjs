@@ -113,9 +113,14 @@ describe("digest session decisions", () => {
 			assert.ok(existsSync(getSessionPath(synced.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR)));
 			assert.deepEqual(readFileSync(session.jsonlPath), before);
 		});
-		it("resumes a state recorded before tools were", () => {
+		it("imports a state recorded before tools were, once, and resumes a call that passes none", () => {
 			const { session } = seed(priors);
-			assert.equal(withTools([...started, tool("move")]).sessionId, session.sessionId);
+			assert.equal(withTools(undefined).sessionId, session.sessionId);
+			const synced = withTools(started);
+			assert.ok(synced.sessionId);
+			assert.notEqual(synced.sessionId, session.sessionId);
+			assert.equal(synced.forkAt, undefined);
+			assert.equal(synced.toolsDigest, __test.toolsDigest(started));
 		});
 	});
 	it("unattributed calls import independently and never write provider state", () => {

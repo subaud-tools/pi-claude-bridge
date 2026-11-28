@@ -69,7 +69,8 @@ export function loadSessionState(piSessionId: string, onReject: (message: string
 		uuids: stored.uuids as (string | null)[],
 		cuttable: stored.cuttable as boolean[],
 		dirtyTail: true,
-		// Optional: absent for a state saved before the bridge tracked tools.
+		// Optional: absent for a state saved before the bridge tracked tools, which the
+		// next query with tools imports afresh (syncSharedSession, tools-unrecorded).
 		...(typeof stored.toolsDigest === "string" && stored.toolsDigest !== "" ? { toolsDigest: stored.toolsDigest } : {}),
 		// Optional: absent for a session recorded under the launch login.
 		...(typeof stored.claudeDir === "string" && stored.claudeDir !== "" ? { claudeDir: stored.claudeDir } : {}),
