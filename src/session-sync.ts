@@ -19,6 +19,10 @@ export interface SessionState extends Recording {
 	/** Digest of the system prompt append CC recorded for this session, which it
 	 *  replays on every resume until a full import. */
 	promptDigest: string;
+	/** Digest of the tool declarations CC recorded for this session, which it also
+	 *  replays on every resume until a full import (toolsDigest in index.ts).
+	 *  Absent on a state recorded before the bridge tracked tools: treated as matching. */
+	toolsDigest?: string;
 	dirtyTail: boolean;
 	/** The Claude Code config directory this session's file lives under
 	 *  (undefined = the launch login's default). A turn under a different

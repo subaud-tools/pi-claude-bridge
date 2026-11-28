@@ -1,4 +1,4 @@
-import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage, toToolDeclaration } from "@earendil-works/pi-ai";
 import { getApiProvider, getModels, registerApiProvider, unregisterApiProviders } from "@earendil-works/pi-ai/compat";
 import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
@@ -677,9 +677,20 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void 
 	debug(`${label}: account=${getActiveAccount().name} claudeDir=${accountClaudeDir(getActiveAccount()) ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
 }
 
+/** Digest of the tools handed to Claude, compared on whole declarations (name,
+ *  description, schema) the way pi-ai's declarationsEqual does, in any order. CC
+ *  records them in the session's prompt snapshot and replays that on every resume. */
+function toolsDigest(tools: readonly Tool[]): string {
+	const declarations = tools.map((tool) => JSON.stringify(toToolDeclaration(tool))).sort();
+	return createHash("sha256").update(JSON.stringify(declarations)).digest("hex");
+}
+
 // Compare pi's values, then retain CC's own records up to the last valid cut.
 // `promptDigest` hashes the provider's whole system prompt plus the preset setting; a
 // change takes a full import, the only path on which CC records a new one.
+// `tools` (the tools handed to Claude) likewise: a changed declaration takes a full
+// import, since CC keeps the tools it recorded on resume. A state recorded before
+// the bridge tracked tools, or a call that passes none, counts as matching.
 function syncSharedSession(
 	messages: Context["messages"],
 	cwd: string,
@@ -689,6 +700,7 @@ function syncSharedSession(
 	traceCallId: string | undefined,
 	promptDigest: string,
 	claudeDir: string | undefined = accountClaudeDir(getActiveAccount()),
+	tools?: readonly Tool[],
 ): SyncResult {
 	let state = sessionStateFor(piSessionId);
 	const before = state;
@@ -718,11 +730,13 @@ function syncSharedSession(
 	const cwdChanged = Boolean(state && safeRealpath(state.cwd) !== safeRealpath(cwd));
 	const promptChanged = Boolean(state && state.promptDigest !== promptDigest);
 	if (promptChanged) debug(`sync: system prompt changed; importing pi history ${sessionTag(piSessionId)}`);
-	const row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
+	const toolsChanged = Boolean(state?.toolsDigest && tools && state.toolsDigest !== toolsDigest(tools));
+	if (toolsChanged) debug(`sync: tools changed since Claude Code recorded them; importing pi history ${sessionTag(piSessionId)}`);
+	const row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged || toolsChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
 	const reason = piSessionId == null ? "unattributed-history" : accountChanged ? "account-changed" : missingFile ? "missing-transcript" : !state ? "no-state"
-		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
+		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : toolsChanged ? "tools-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
 	const decision = (path: string, after: string) => {
 		traceStrict("decision", {
@@ -843,6 +857,7 @@ export const __test = {
 	effortForReasoning,
 	thinkingForReasoning,
 	syncSharedSession,
+	toolsDigest,
 	extractUserPromptBlocks,
 	consumeQuery,
 	finalizeCurrentStream,
@@ -2132,7 +2147,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// after compaction), the session's mark is the only sign of the rewrite.
 		const historyRewritten = rewrittenUnderQuery || (piSessionId !== null && historyRewrittenBySession.has(piSessionId));
 		const promptDigest = createHash("sha256").update(JSON.stringify([providerSettings.systemPromptPreset ?? null, systemPromptText ?? ""])).digest("hex");
-		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, claudeDir);
+		const queryToolsDigest = toolsDigest(mcpTools);
+		const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, piSessionId, traceCallId, promptDigest, claudeDir, mcpTools);
 		if (syncResult.created) createdBeforeLaunch = { id: syncResult.targetSessionId, cwd, claudeDir };
 		// This query starts from the history pi has now: consume this session's
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
@@ -2307,7 +2323,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			// Costs the next turn a prefix-write; diag/audit-cache.mjs fails on it.
 			if (!dirty && (recording.hasGaps || (syncResult.created && !recording.hasProgress))) debug(`recording: clean end left messages unrecorded ${sessionTag(piSessionId)}`);
 			if (piSessionId == null || sessionStateFor(piSessionId) !== expectedState || (syncResult.created && !recording.hasProgress)) return;
-			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest,
+			const state: SessionState = { ...copyRecording(recording.recorded), ccSessionId: syncResult.targetSessionId, cwd, model: cliModel, promptDigest, toolsDigest: queryToolsDigest,
 				// Only a named account's directory is recorded; the launch login's is the default.
 				...(account.configDir ? { claudeDir } : {}),
 				dirtyTail: dirty || queryCtx.historyStale || recording.hasGaps };

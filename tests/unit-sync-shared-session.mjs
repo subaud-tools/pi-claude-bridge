@@ -85,6 +85,39 @@ describe("digest session decisions", () => {
 		assert.notEqual(changed.sessionId, session.sessionId);
 		assert.equal(changed.forkAt, undefined, "a fork would keep CC's recorded prompt");
 	});
+	describe("tools Claude Code recorded with the conversation", () => {
+		const tool = (name, properties = { path: { type: "string" } }) => ({ name, description: `${name} a file`, parameters: { type: "object", properties } });
+		const started = [tool("read"), tool("write")];
+		const priors = [user("hi"), say("hello")];
+		const next = [...priors, user("next")];
+		const withTools = (tools) => __test.syncSharedSession(next, cwd, new Map(), "sonnet", "pi", undefined, "", undefined, tools);
+		it("resumes with the same tools, in any order", () => {
+			const { session } = seed(priors, { toolsDigest: __test.toolsDigest(started) });
+			const before = readFileSync(session.jsonlPath);
+			assert.equal(withTools([tool("read"), tool("write")]).sessionId, session.sessionId);
+			assert.equal(withTools([tool("write"), tool("read")]).sessionId, session.sessionId);
+			assert.deepEqual(readFileSync(session.jsonlPath), before);
+		});
+		for (const [name, tools] of [
+			["a tool added", [...started, tool("move")]],
+			["a tool removed", [tool("read")]],
+			["a schema that gained a property", [tool("read"), tool("write", { path: { type: "string" }, batch: { type: "string" } })]],
+		]) it(`${name} imports pi's history into a new transcript`, () => {
+			const { session } = seed(priors, { toolsDigest: __test.toolsDigest(started) });
+			const before = readFileSync(session.jsonlPath);
+			const synced = withTools(tools);
+			assert.ok(synced.sessionId);
+			assert.notEqual(synced.sessionId, session.sessionId);
+			assert.equal(synced.forkAt, undefined, "a fork would keep CC's recorded tools");
+			assert.deepEqual(synced.recorded.digests, digestMessages(priors));
+			assert.ok(existsSync(getSessionPath(synced.sessionId, cwd, process.env.CLAUDE_CONFIG_DIR)));
+			assert.deepEqual(readFileSync(session.jsonlPath), before);
+		});
+		it("resumes a state recorded before tools were", () => {
+			const { session } = seed(priors);
+			assert.equal(withTools([...started, tool("move")]).sessionId, session.sessionId);
+		});
+	});
 	it("unattributed calls import independently and never write provider state", () => {
 		const priors = [user("hi"), say("hello")];
 		const { session, state } = seed(priors);
