@@ -1,5 +1,9 @@
 # Changelog
 
+## UNRELEASED
+
+- **Fix: /claude-account sign-in without a local browser** — the panel shows Claude's sign-in link and takes the code back, and closes with q.
+
 ## 0.13.1 — 2026-11-27
 
 - **Fix: preserve parent UI when headless subagents start (#292)** — Rate-limit warnings and other bridge notices still reach the parent session. Thanks @leierx.

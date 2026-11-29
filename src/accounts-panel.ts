@@ -16,6 +16,8 @@ export interface AccountsPanelOptions {
 	theme: PanelTheme;
 	requestRender(): void;
 	onClose(): void;
+	/** Open straight at the signing-in screen for a new account of this name. */
+	startAdd?: string;
 }
 
 type Mode = "list" | "name" | "rename" | "confirmRemove" | "signingIn";
@@ -68,6 +70,10 @@ export class AccountsPanel implements Component {
 		this.#o = options;
 		this.#reload();
 		this.#loadStatuses(this.#accounts);
+		if (options.startAdd !== undefined) {
+			this.#selected = this.#accounts.length;
+			this.#track(this.#add(options.startAdd));
+		}
 	}
 
 	/** Resolves once every action started so far has finished. */
