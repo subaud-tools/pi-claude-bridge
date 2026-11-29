@@ -52,7 +52,7 @@ describe("startSignin", () => {
 		try {
 			const claudeBin = s.script("claude", `open "https://claude.com/cai/oauth/authorize?${QUERY}"\necho "Login successful."`);
 			const result = await signin.startSignin(LAUNCH, { claudeBin, openBin: s.openBin }).done;
-			assert.deepEqual(result, { ok: true, rewritten: true });
+			assert.deepEqual(result, { ok: true, rewritten: true, opened: true });
 			assert.equal(readFileSync(s.opened, "utf8").trim(), signin.rewriteSigninUrl(`https://claude.com/cai/oauth/authorize?${QUERY}`));
 		} finally { s.cleanup(); }
 	});
@@ -62,7 +62,7 @@ describe("startSignin", () => {
 		try {
 			const claudeBin = s.script("claude", `open "https://example.com/"`);
 			const result = await signin.startSignin(LAUNCH, { claudeBin, openBin: s.openBin }).done;
-			assert.deepEqual(result, { ok: true, rewritten: false });
+			assert.deepEqual(result, { ok: true, rewritten: false, opened: true });
 			assert.equal(readFileSync(s.opened, "utf8").trim(), "https://example.com/");
 		} finally { s.cleanup(); }
 	});
@@ -72,7 +72,7 @@ describe("startSignin", () => {
 		try {
 			const claudeBin = s.script("claude", `echo "Paste code here if prompted >"\necho "OAuth error: invalid_grant" >&2\nexit 1`);
 			const result = await signin.startSignin(LAUNCH, { claudeBin, openBin: s.openBin }).done;
-			assert.deepEqual(result, { ok: false, reason: "OAuth error: invalid_grant", cancelled: false });
+			assert.deepEqual(result, { ok: false, reason: "OAuth error: invalid_grant", cancelled: false, codeSent: false });
 		} finally { s.cleanup(); }
 	});
 
@@ -97,7 +97,7 @@ describe("startSignin", () => {
 			await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "");
 			const grandchild = Number(readFileSync(pidFile, "utf8"));
 			run.cancel();
-			assert.deepEqual(await run.done, { ok: false, reason: "cancelled", cancelled: true });
+			assert.deepEqual(await run.done, { ok: false, reason: "cancelled", cancelled: true, codeSent: false });
 			await waitUntil(() => !alive(grandchild));
 			const after = readdirSync(tmpdir()).filter((n) => n.startsWith("claude-bridge-signin-") && !before.has(n));
 			assert.deepEqual(after, [], "the stand-in directory is removed");
@@ -115,6 +115,66 @@ describe("startSignin", () => {
 			signin.cancelAllSignins();
 			assert.equal((await run.done).cancelled, true);
 			await waitUntil(() => !alive(grandchild));
+		} finally { s.cleanup(); }
+	});
+});
+
+describe("startSignin with no browser opener (link and code)", () => {
+	const URL = `https://claude.ai/oauth/authorize?${QUERY}`;
+	// What Claude Code 2.1.332 prints when no browser opens, OSC 8 hyperlink codes included,
+	// then it reads the code from its input.
+	const linkThenCode = (s, seen) => s.script("claude", [
+		`printf 'Opening browser to sign in\\342\\200\\246\\n'`,
+		`printf "If the browser didn't open, visit:\\n"`,
+		`printf '\\033]8;;%s\\007%s\\033]8;;\\007\\n' '${URL}' '${URL}'`,
+		`printf 'Paste code here if prompted > '`,
+		`read code`,
+		`printf '%s' "$code" > "${seen}"`,
+		`if [ "$code" = "good-code" ]; then echo "Login successful."; exit 0; fi`,
+		`echo "OAuth error: Invalid code" >&2`,
+		`exit 1`,
+	].join("\n"));
+
+	it("hears the link rewritten through logout, and passes the code to Claude's input", async () => {
+		const s = sandbox();
+		try {
+			const seen = join(s.dir, "seen");
+			const run = signin.startSignin(LAUNCH, { claudeBin: linkThenCode(s, seen), openBin: s.openBin });
+			const heard = [];
+			run.onLink((url) => heard.push(url));
+			await waitUntil(() => heard.length > 0);
+			assert.deepEqual(heard, [signin.rewriteSigninUrl(URL)]);
+			assert.ok(heard[0].startsWith("https://claude.ai/logout?returnTo="));
+			const late = [];
+			run.onLink((url) => late.push(url));
+			assert.deepEqual(late, heard, "a listener added after the link arrives hears it at once");
+			run.sendCode("good-code");
+			assert.deepEqual(await run.done, { ok: true, rewritten: false, opened: false });
+			assert.equal(readFileSync(seen, "utf8"), "good-code");
+		} finally { s.cleanup(); }
+	});
+
+	it("a code Claude turns down fails with codeSent and Claude's reason", async () => {
+		const s = sandbox();
+		try {
+			const seen = join(s.dir, "seen");
+			const run = signin.startSignin(LAUNCH, { claudeBin: linkThenCode(s, seen), openBin: s.openBin });
+			await new Promise((resolve) => run.onLink(resolve));
+			run.sendCode("bad-code");
+			assert.deepEqual(await run.done, { ok: false, reason: "OAuth error: Invalid code", cancelled: false, codeSent: true });
+			assert.equal(readFileSync(seen, "utf8"), "bad-code");
+		} finally { s.cleanup(); }
+	});
+
+	it("a link that isn't a sign-in URL is passed on as printed", async () => {
+		const s = sandbox();
+		try {
+			const claudeBin = s.script("claude", `echo "If the browser didn't open, visit: https://example.com/x?y=1"\nsleep 0.2`);
+			const run = signin.startSignin(LAUNCH, { claudeBin, openBin: s.openBin });
+			const heard = [];
+			run.onLink((url) => heard.push(url));
+			await run.done;
+			assert.deepEqual(heard, ["https://example.com/x?y=1"]);
 		} finally { s.cleanup(); }
 	});
 });
