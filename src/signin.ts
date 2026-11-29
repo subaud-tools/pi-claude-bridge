@@ -7,6 +7,11 @@
 // "Switch account" button drops the request, and the browser is usually signed
 // in to a different account than the one being added. See the spec, "Why
 // switching accounts failed, and the fix".
+//
+// Where no browser opens (a Linux machine reached from another device), Claude
+// Code prints "If the browser didn't open, visit: <url>" and waits at "Paste
+// code here if prompted >" for the code Claude's page gives. The run hears that
+// link (rewritten the same way) through onLink and passes a code back with sendCode.
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,11 +27,17 @@ export function rewriteSigninUrl(arg: string): string | undefined {
 	return `https://claude.ai/logout?returnTo=${encodeURIComponent(`/oauth/authorize?${match[1]}`)}`;
 }
 
-export type SigninResult = { ok: true; rewritten: boolean } | { ok: false; reason: string; cancelled: boolean };
+/** rewritten: the `open` stand-in ran and rewrote the URL. opened: the stand-in ran at all.
+ *  codeSent: a code was passed to Claude Code's input before it exited. */
+export type SigninResult = { ok: true; rewritten: boolean; opened: boolean } | { ok: false; reason: string; cancelled: boolean; codeSent: boolean };
 
 export interface SigninRun {
 	readonly done: Promise<SigninResult>;
 	cancel(): void;
+	/** Hear the copy-the-code link Claude Code prints; a listener added after it arrived hears it at once. */
+	onLink(listener: (url: string) => void): void;
+	/** Pass the code Claude's page gave to Claude Code's input. */
+	sendCode(code: string): void;
 }
 
 export interface SigninOptions {
@@ -79,12 +90,22 @@ function standInSource(openBin: string): string {
 	].join("\n");
 }
 
+const stripTerminalCodes = (text: string) => text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;]*[A-Za-z]/g, "");
+
+/** The copy-the-code link in Claude Code's output (billet's pattern), once it is whole:
+ *  followed by whitespace, so a link cut between two reads is not taken early. */
+export function findSigninLink(output: string): string | undefined {
+	const match = /visit:\s+(https:\/\/\S+)\s/.exec(stripTerminalCodes(output));
+	if (!match) return undefined;
+	return rewriteSigninUrl(match[1]!) ?? match[1]!;
+}
+
 function lastLine(output: string): string | undefined {
-	return output
-		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;]*[A-Za-z]/g, "")
+	return stripTerminalCodes(output)
 		.split("\n")
-		.map((line) => line.trim())
-		.filter((line) => line && !line.startsWith("Paste code here"))
+		// The prompt has no newline, so what Claude prints after a code shares its line.
+		.map((line) => line.replace(/^\s*Paste code here[^>]*>/, "").trim())
+		.filter(Boolean)
 		.pop();
 }
 
@@ -102,9 +123,23 @@ export function startSignin(account: Account, opts: SigninOptions = {}): SigninR
 
 	let output = "";
 	let cancelled = false;
+	let codeSent = false;
+	// Everything printed until the link is found, kept whole (output keeps only its tail).
+	let head = "";
+	let link: string | undefined;
+	const listeners: Array<(url: string) => void> = [];
 	// detached: its own process group, so cancel() also stops what it started.
 	const child = spawn(opts.claudeBin ?? "claude", ["auth", "login", "--claudeai"], { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
-	const keep = (data: Buffer) => { output = (output + data.toString()).slice(-4000); };
+	const keep = (data: Buffer) => {
+		const text = data.toString();
+		output = (output + text).slice(-4000);
+		if (link !== undefined || head.length > 64_000) return;
+		head += text;
+		link = findSigninLink(head);
+		if (link !== undefined) for (const listener of listeners) listener(link);
+	};
+	// Writing a code after Claude Code exited must not crash pi.
+	child.stdin?.on("error", () => {});
 	child.stdout?.on("data", keep);
 	child.stderr?.on("data", keep);
 
@@ -118,12 +153,13 @@ export function startSignin(account: Account, opts: SigninOptions = {}): SigninR
 				rmSync(dir, { recursive: true, force: true });
 				resolve(result);
 			};
-			child.on("error", (error) => finish({ ok: false, reason: error.message, cancelled: false }));
+			child.on("error", (error) => finish({ ok: false, reason: error.message, cancelled: false, codeSent }));
 			child.on("exit", (code, signal) => {
-				const rewritten = existsSync(log) && readFileSync(log, "utf8").includes('"rewritten":true');
-				if (cancelled) finish({ ok: false, reason: "cancelled", cancelled: true });
-				else if (code === 0) finish({ ok: true, rewritten });
-				else finish({ ok: false, reason: lastLine(output) ?? `claude auth login exited with ${code ?? signal}`, cancelled: false });
+				const opened = existsSync(log);
+				const rewritten = opened && readFileSync(log, "utf8").includes('"rewritten":true');
+				if (cancelled) finish({ ok: false, reason: "cancelled", cancelled: true, codeSent });
+				else if (code === 0) finish({ ok: true, rewritten, opened });
+				else finish({ ok: false, reason: lastLine(output) ?? `claude auth login exited with ${code ?? signal}`, cancelled: false, codeSent });
 			});
 		}),
 		cancel() {
@@ -131,6 +167,15 @@ export function startSignin(account: Account, opts: SigninOptions = {}): SigninR
 			if (child.pid !== undefined) {
 				try { process.kill(-child.pid, "SIGTERM"); } catch { /* already gone */ }
 			}
+		},
+		onLink(listener) {
+			listeners.push(listener);
+			if (link !== undefined) listener(link);
+		},
+		sendCode(code) {
+			if (!child.stdin || child.stdin.destroyed) return;
+			codeSent = true;
+			child.stdin.write(`${code}\n`);
 		},
 	};
 	running.add(run);
