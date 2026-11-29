@@ -12,6 +12,7 @@ import {
 	loadRegistry,
 	restoreAccount,
 	setActiveAccount,
+	validateName,
 	type Account,
 	type AccountEntryData,
 } from "./accounts.js";
@@ -44,7 +45,7 @@ export interface AccountsWiringDeps {
 }
 
 const SUBCOMMANDS: AutocompleteItem[] = [
-	{ value: "add", label: "add", description: "Sign in another account in your browser" },
+	{ value: "add", label: "add", description: "Sign in another account" },
 	{ value: "all", label: "all", description: "Switch this and every open session to an account" },
 	{ value: "list", label: "list", description: "List the accounts" },
 	{ value: "default", label: "default", description: "Set the account new sessions start on" },
@@ -179,12 +180,16 @@ export function registerAccounts(pi: ExtensionAPI, deps: AccountsWiringDeps = {}
 		}
 		if (sub === "add") {
 			if (!arg) return usage();
-			ctx.ui.notify(`Opening your browser to sign in ${arg}…`, "info");
-			const result = await service.add(arg);
-			if (!result.ok) return report(result, "");
-			const as = result.value.status.email ? ` as ${result.value.status.email}` : "";
-			const note = result.value.rewritten ? "" : " The browser opened without the sign-out step.";
-			return report(result, `Signed in ${arg}${as}.${note}`);
+			if (ctx.mode !== "tui") {
+				ctx.ui.notify("Adding an account shows a sign-in link and takes a code; run it in the interactive TUI.", "warning");
+				return;
+			}
+			// The same checks service.add makes first, so a bad name never opens the panel.
+			const { registry, problem } = service.load();
+			if (problem) return ctx.ui.notify(`The accounts file has a problem, so nothing was changed: ${problem}`, "warning");
+			const invalid = validateName(arg, registry);
+			if (invalid) return ctx.ui.notify(`Not added: ${invalid}.`, "warning");
+			return openPanel(ctx, arg);
 		}
 		if (sub === "default" && arg) return report(service.setDefault(arg), `New sessions start on ${arg}.`);
 		if (sub === "all") {
@@ -228,7 +233,7 @@ export function registerAccounts(pi: ExtensionAPI, deps: AccountsWiringDeps = {}
 		return [...(problem ? [`Accounts file problem: ${problem}`] : []), ...lines].join("\n");
 	}
 
-	async function openPanel(ctx: ExtensionCommandContext): Promise<void> {
+	async function openPanel(ctx: ExtensionCommandContext, startAdd?: string): Promise<void> {
 		await ctx.ui.custom<void>(
 			(tui, theme, _keybindings, done) => new AccountsPanel({
 				service,
@@ -236,6 +241,7 @@ export function registerAccounts(pi: ExtensionAPI, deps: AccountsWiringDeps = {}
 				theme,
 				requestRender: () => tui.requestRender(),
 				onClose: () => done(undefined),
+				startAdd,
 			}),
 			{ overlay: true, overlayOptions: { anchor: "center", width: BOX_WIDTH } },
 		);

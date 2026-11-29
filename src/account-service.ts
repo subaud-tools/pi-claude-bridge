@@ -27,8 +27,15 @@ export type Result<T> = { ok: true; value: T; reason?: undefined } | { ok: false
 
 export interface SigninOutcome {
 	status: AuthStatus;
+	/** The `open` stand-in rewrote the browser's URL through claude.ai's logout. */
 	rewritten: boolean;
+	/** The `open` stand-in ran at all; where no browser opens, it never does. */
+	opened: boolean;
 }
+
+/** Hears each sign-in run as it starts. After a code Claude turned down, a new run
+ *  starts for the same account and `rejected` carries Claude's reason. */
+export type OnSigninStart = (run: SigninRun, rejected?: string) => void;
 
 export interface AccountServiceDeps {
 	root: string;
@@ -131,7 +138,7 @@ export class AccountService {
 		return ok({ switchedTo, keptFolder });
 	}
 
-	async add(name: string, onStart?: (run: SigninRun) => void): Promise<Result<{ account: Account } & SigninOutcome>> {
+	async add(name: string, onStart?: OnSigninStart): Promise<Result<{ account: Account } & SigninOutcome>> {
 		const { registry, problem } = this.load();
 		if (problem) return fail(`The accounts file has a problem, so nothing was changed: ${problem}`);
 		const invalid = validateName(name, registry);
@@ -160,20 +167,29 @@ export class AccountService {
 		return ok({ account, ...signedIn.value });
 	}
 
-	async signInAgain(name: string, onStart?: (run: SigninRun) => void): Promise<Result<SigninOutcome>> {
+	async signInAgain(name: string, onStart?: OnSigninStart): Promise<Result<SigninOutcome>> {
 		const account = byName(this.load().registry, name);
 		if (!account) return fail(`No account named "${name}".`);
 		return this.#signIn(account, onStart);
 	}
 
-	async #signIn(account: Account, onStart?: (run: SigninRun) => void): Promise<Result<SigninOutcome>> {
-		const run = this.#deps.startSignin(account);
-		onStart?.(run);
-		const result = await run.done;
-		if (!result.ok) return fail((result as { cancelled: boolean }).cancelled ? "cancelled" : `Sign-in didn't finish: ${reasonOf(result)}`);
-		const status = await this.#deps.readStatus(account);
-		if (!status.loggedIn) return fail(`Sign-in didn't finish: ${status.problem ?? "Claude Code reports no login for this account"}`);
-		return ok({ status, rewritten: result.rewritten });
+	async #signIn(account: Account, onStart?: OnSigninStart): Promise<Result<SigninOutcome>> {
+		let rejected: string | undefined;
+		for (;;) {
+			const run = this.#deps.startSignin(account);
+			onStart?.(run, rejected);
+			const result = await run.done;
+			if (result.ok) {
+				const status = await this.#deps.readStatus(account);
+				if (!status.loggedIn) return fail(`Sign-in didn't finish: ${status.problem ?? "Claude Code reports no login for this account"}`);
+				return ok({ status, rewritten: result.rewritten, opened: result.opened });
+			}
+			const failed = result as { cancelled: boolean; codeSent: boolean };
+			if (failed.cancelled) return fail("cancelled");
+			// A code Claude turned down: sign in again for the same account, with a new link.
+			if (!failed.codeSent) return fail(`Sign-in didn't finish: ${reasonOf(result)}`);
+			rejected = reasonOf(result);
+		}
 	}
 
 	/** Whether `dir` really lies inside <root>/accounts/ (symlinks and .. resolved). */

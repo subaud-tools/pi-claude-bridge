@@ -1,8 +1,10 @@
 // The panel a bare /claude-account opens: one row per account, "+ Add account",
 // the selected row's description, one message line, and a key-hint footer.
+// Signing in shows Claude's sign-in link and a field for the code its page
+// gives, so it works where no browser opens on this machine.
 import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
 import { LAUNCH_ID, type Account } from "./accounts.js";
-import type { AccountService, Result, SigninOutcome } from "./account-service.js";
+import type { AccountService, OnSigninStart, Result, SigninOutcome } from "./account-service.js";
 import { BOX_WIDTH, PADDING, renderBox, type PanelTheme } from "./panel-box.js";
 import type { AuthStatus, SigninRun } from "./signin.js";
 
@@ -14,6 +16,8 @@ export interface AccountsPanelOptions {
 	theme: PanelTheme;
 	requestRender(): void;
 	onClose(): void;
+	/** Open straight at the signing-in screen for a new account of this name. */
+	startAdd?: string;
 }
 
 type Mode = "list" | "name" | "rename" | "confirmRemove" | "signingIn";
@@ -22,14 +26,27 @@ const INNER = BOX_WIDTH - 2 - PADDING * 2;
 const NAME_WIDTH = 11;
 const DEFAULT_TAG = " default";
 const HELP_LINES = 3;
+// Lines kept for the sign-in link: a real one wraps to about ten, and the screen
+// keeps one height from "getting the sign-in link…" through a new link after a
+// code Claude turned down.
+const LINK_LINES = 12;
 const FOOTERS: Record<Mode, string> = {
-	list: "↑↓ · enter use · a all · d default · esc close",
+	list: "j k move · space use · a all · d default · q close",
 	name: "enter save · esc back",
 	rename: "enter save · esc back",
 	confirmRemove: "y remove · any other key keeps it",
-	signingIn: "esc cancel",
+	signingIn: "enter send code · q cancel",
 };
-const WAITING_HELP = "On Claude's page, enter the account's email, click the link in the email, then Authorize.";
+const OPEN_LINK = "Open this link on any device signed in to the account you want:";
+const PASTE_CODE = "If Claude's page shows a code, paste it here and press enter:";
+
+// The link cut to the box, every piece an OSC 8 hyperlink to the whole link, so
+// a terminal that follows hyperlinks opens it from any of its lines.
+const linkLines = (url: string): string[] => {
+	const lines: string[] = [];
+	for (let i = 0; i < url.length; i += INNER) lines.push(`\x1b]8;;${url}\x07${url.slice(i, i + INNER)}\x1b]8;;\x07`);
+	return lines;
+};
 
 const plan = (type?: string) => (type ? type[0]!.toUpperCase() + type.slice(1) : undefined);
 
@@ -44,12 +61,19 @@ export class AccountsPanel implements Component {
 	#input: Input | undefined;
 	#target: Account | undefined;
 	#signin: SigninRun | undefined;
+	#signinName = "";
+	#link: string | undefined;
+	#checking = false;
 	#pending: Promise<void> = Promise.resolve();
 
 	constructor(options: AccountsPanelOptions) {
 		this.#o = options;
 		this.#reload();
 		this.#loadStatuses(this.#accounts);
+		if (options.startAdd !== undefined) {
+			this.#selected = this.#accounts.length;
+			this.#track(this.#add(options.startAdd));
+		}
 	}
 
 	/** Resolves once every action started so far has finished. */
@@ -74,12 +98,19 @@ export class AccountsPanel implements Component {
 		} else if (this.#mode === "confirmRemove") {
 			for (const line of wrapTextWithAnsi(this.#removePrompt(), INNER)) body.push(theme.fg("warning", line));
 		} else {
-			body.push(theme.fg("accent", "waiting for browser sign-in…"), "");
-			for (const line of wrapTextWithAnsi(WAITING_HELP, INNER)) body.push(theme.fg("dim", line));
+			body.push(theme.fg("accent", `Sign in ${this.#signinName}`), "");
+			for (const line of wrapTextWithAnsi(OPEN_LINK, INNER)) body.push(theme.fg("dim", line));
+			const link = this.#link ? linkLines(this.#link).map((line) => theme.fg("accent", line)) : [theme.fg("dim", "getting the sign-in link…")];
+			body.push(...link);
+			for (let i = link.length; i < LINK_LINES; i++) body.push("");
+			body.push("");
+			for (const line of wrapTextWithAnsi(PASTE_CODE, INNER)) body.push(theme.fg("dim", line));
+			body.push(this.#checking ? theme.fg("dim", "checking the code…") : theme.fg("accent", this.#input?.render(INNER)[0] ?? ""));
 		}
-		// One height for every mode, so the centered overlay never jumps: the
-		// rows, "+ Add account", a blank, the description, a blank.
-		const height = this.#accounts.length + 1 + 1 + HELP_LINES + 1;
+		// One height for every mode but signing in, so the centered overlay never
+		// jumps: the rows, "+ Add account", a blank, the description, a blank.
+		// Signing in needs room for the link, and keeps its own height throughout.
+		const height = Math.max(this.#accounts.length + 1 + 1 + HELP_LINES + 1, this.#mode === "signingIn" ? body.length : 0);
 		while (body.length < height) body.push("");
 		body.length = height;
 		body.push(...this.#messageLines());
@@ -94,7 +125,10 @@ export class AccountsPanel implements Component {
 			return;
 		}
 		if (this.#mode === "signingIn") {
-			if (escape) this.#signin?.cancel();
+			// q cancels unless it is part of a code being typed.
+			if (escape || (data === "q" && (this.#checking || !this.#input?.getValue()))) this.#signin?.cancel();
+			else if (!this.#checking) this.#input?.handleInput(data);
+			this.#o.requestRender();
 			return;
 		}
 		if (this.#mode === "confirmRemove") {
@@ -105,7 +139,7 @@ export class AccountsPanel implements Component {
 			this.#o.requestRender();
 			return;
 		}
-		if (escape) {
+		if (escape || data === "q") {
 			this.#o.onClose();
 			return;
 		}
@@ -160,9 +194,9 @@ export class AccountsPanel implements Component {
 
 	#help(): string {
 		const account = this.#accounts[this.#selected];
-		if (!account) return "Sign in another Claude account in your browser. The browser is signed out of claude.ai first.";
+		if (!account) return "Sign in another Claude account: open the link shown on any device and paste back the code. The link signs claude.ai out first.";
 		const status = this.#status.get(account.id);
-		if (status && status !== "loading" && !status.loggedIn) return "Signed out. Enter signs this account in again in your browser.";
+		if (status && status !== "loading" && !status.loggedIn) return "Signed out. Space signs this account in again.";
 		return `This session uses ${this.#o.service.active().name}. Enter switches this session; a switches every session; d sets default; r renames; x removes.`;
 	}
 
@@ -232,7 +266,7 @@ export class AccountsPanel implements Component {
 	}
 
 	async #add(name: string): Promise<void> {
-		const result = await this.#o.service.add(name, (run) => this.#waitOn(run));
+		const result = await this.#o.service.add(name, this.#waitOn(name));
 		this.#endWait();
 		this.#reload();
 		if (result.ok) {
@@ -243,7 +277,7 @@ export class AccountsPanel implements Component {
 	}
 
 	async #signInAgain(account: Account): Promise<void> {
-		const result = await this.#o.service.signInAgain(account.name, (run) => this.#waitOn(run));
+		const result = await this.#o.service.signInAgain(account.name, this.#waitOn(account.name));
 		this.#endWait();
 		if (result.ok) this.#status.set(account.id, result.value.status);
 		this.#message = this.#signinMessage(account.name, result);
@@ -252,7 +286,8 @@ export class AccountsPanel implements Component {
 	#signinMessage(name: string, result: Result<SigninOutcome>): { kind: "ok" | "error"; text: string } {
 		if (!result.ok) return result.reason === "cancelled" ? { kind: "ok", text: "Sign-in cancelled." } : { kind: "error", text: result.reason };
 		const as = result.value.status.email ? ` as ${result.value.status.email}` : "";
-		const note = result.value.rewritten ? "" : " The browser opened without the sign-out step.";
+		// Said only when the browser opened here and missed the sign-out step.
+		const note = result.value.opened && !result.value.rewritten ? " The browser opened without the sign-out step." : "";
 		return { kind: "ok", text: `Signed in ${name}${as}.${note}` };
 	}
 
@@ -264,15 +299,38 @@ export class AccountsPanel implements Component {
 			: { kind: "error", text: result.reason };
 	}
 
-	#waitOn(run: SigninRun): void {
-		this.#signin = run;
-		this.#mode = "signingIn";
-		this.#message = undefined;
-		this.#o.requestRender();
+	/** Shows the signing-in screen for each run of `name`'s sign-in. */
+	#waitOn(name: string): OnSigninStart {
+		return (run, rejected) => {
+			this.#signin = run;
+			this.#signinName = name;
+			this.#link = undefined;
+			this.#checking = false;
+			this.#mode = "signingIn";
+			this.#message = rejected ? { kind: "error", text: `Claude didn't accept that code: ${rejected}. Open the new link for a new one.` } : undefined;
+			const input = new Input();
+			input.onSubmit = (text) => {
+				const code = text.trim();
+				if (!code) return;
+				run.sendCode(code);
+				this.#checking = true;
+				this.#o.requestRender();
+			};
+			this.#input = input;
+			run.onLink((url) => {
+				if (this.#signin !== run) return;
+				this.#link = url;
+				this.#o.requestRender();
+			});
+			this.#o.requestRender();
+		};
 	}
 
 	#endWait(): void {
 		this.#signin = undefined;
+		this.#input = undefined;
+		this.#link = undefined;
+		this.#checking = false;
 		this.#mode = "list";
 	}
 
