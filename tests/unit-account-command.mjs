@@ -14,9 +14,11 @@ const bc = await import("../src/account-broadcast.js");
 let root;
 const WORK = () => ({ id: "a1b2c3d4", name: "work", configDir: join(root, "accounts", "a1b2c3d4") });
 
-function harness({ accounts = [WORK()], defaultId = "launch" } = {}) {
+const plain = { fg: (_c, t) => t, bold: (t) => t };
+
+function harness({ accounts = [WORK()], defaultId = "launch", startSignin } = {}) {
 	acc.saveRegistry(root, { version: 1, default: defaultId, accounts: [{ ...acc.LAUNCH_ACCOUNT }, ...accounts] });
-	const handlers = new Map(), entries = [], commands = new Map(), notes = [], statuses = [];
+	const handlers = new Map(), entries = [], commands = new Map(), notes = [], statuses = [], panels = [];
 	const pi = {
 		on: (event, h) => handlers.set(event, [...(handlers.get(event) ?? []), h]),
 		registerCommand: (name, options) => commands.set(name, options),
@@ -25,19 +27,23 @@ function harness({ accounts = [WORK()], defaultId = "launch" } = {}) {
 	registerAccounts(pi, {
 		root,
 		readStatus: async (a) => ({ loggedIn: true, email: `${a.name}@x.io`, subscriptionType: "max" }),
-		startSignin: () => ({ done: Promise.resolve({ ok: true, rewritten: true }), cancel() {} }),
+		startSignin: startSignin ?? (() => ({ done: Promise.resolve({ ok: true, rewritten: true, opened: true }), cancel() {}, onLink() {}, sendCode() {} })),
 		signOut: async () => {},
 	});
 	const ui = {
 		notify: (text, kind) => notes.push([kind, text]),
 		setStatus: (key, text) => statuses.push([key, text]),
 		confirm: async () => true,
-		custom: async () => { notes.push(["custom", "panel"]); },
+		// Builds the component as pi would, so a test can look at the panel it opened.
+		custom: async (factory) => {
+			notes.push(["custom", "panel"]);
+			panels.push(factory({ requestRender() {} }, plain, undefined, () => {}));
+		},
 	};
 	const ctx = (over = {}) => ({ ui, mode: "tui", hasUI: true, model: { baseUrl: "claude-bridge" }, sessionManager: { getBranch: () => entries }, ...over });
 	const emit = async (event, e, c) => { for (const h of handlers.get(event) ?? []) await h(e, c); };
 	const run = (args, c = ctx()) => commands.get("claude-account").handler(args, c);
-	return { entries, commands, notes, statuses, ctx, emit, run };
+	return { entries, commands, notes, statuses, panels, ctx, emit, run };
 }
 
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), "account-command-")); });
@@ -104,10 +110,33 @@ describe("subcommands", () => {
 		assert.equal(acc.loadRegistry(root).registry.default, "a1b2c3d4");
 	});
 
-	it("add <name> signs in and reports the email", async () => {
-		const h = harness({ accounts: [] });
+	it("add <name> in the TUI opens the panel at the signing-in screen for it", async () => {
+		let link;
+		const h = harness({ accounts: [], startSignin: (a) => ({ done: new Promise(() => {}), cancel() {}, onLink(fn) { link = fn; }, sendCode() {}, account: a }) });
 		await h.run("add personal");
-		assert.deepEqual(h.notes.at(-1), ["info", "Signed in personal as personal@x.io."]);
+		assert.deepEqual(h.notes.at(-1), ["custom", "panel"]);
+		const screen = () => h.panels[0].render(100).join("\n");
+		assert.match(screen(), /Sign in personal/);
+		assert.match(screen(), /enter send code · q cancel/);
+		link("https://claude.ai/logout?returnTo=x");
+		assert.match(screen(), /https:\/\/claude\.ai\/logout\?returnTo=x/);
+	});
+
+	it("add with a name the service would turn down says why, without opening the panel", async () => {
+		const h = harness();
+		await h.run("add work");
+		assert.equal(h.notes.at(-1)[0], "warning");
+		assert.match(h.notes.at(-1)[1], /^Not added: .*already exists/);
+		assert.deepEqual(h.panels, []);
+	});
+
+	it("add outside the TUI says to run it in the TUI", async () => {
+		let started = false;
+		const h = harness({ accounts: [], startSignin: () => { started = true; } });
+		await h.run("add personal", h.ctx({ mode: "rpc" }));
+		assert.equal(h.notes.at(-1)[0], "warning");
+		assert.match(h.notes.at(-1)[1], /TUI/);
+		assert.equal(started, false);
 	});
 
 	it("list prints each account with the active marker, login and default", async () => {

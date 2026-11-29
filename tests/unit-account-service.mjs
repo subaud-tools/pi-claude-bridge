@@ -15,7 +15,7 @@ let root, log;
 function makeService(over = {}) {
 	return new AccountService({
 		root,
-		startSignin: () => ({ done: Promise.resolve({ ok: true, rewritten: true }), cancel() {} }),
+		startSignin: () => ({ done: Promise.resolve({ ok: true, rewritten: true, opened: true }), cancel() {} }),
 		readStatus: async () => ({ loggedIn: true, email: "court@subaud.io", subscriptionType: "max" }),
 		signOut: async (a) => { log.push(["signOut", a.name]); },
 		onSwitch: (a) => log.push(["switch", a.name]),
@@ -60,15 +60,32 @@ describe("add", () => {
 	});
 
 	it("a failed sign-in removes the folder and saves nothing", async () => {
-		const r = await makeService({ startSignin: () => ({ done: Promise.resolve({ ok: false, reason: "boom", cancelled: false }), cancel() {} }) }).add("work");
+		const r = await makeService({ startSignin: () => ({ done: Promise.resolve({ ok: false, reason: "boom", cancelled: false, codeSent: false }), cancel() {} }) }).add("work");
 		assert.deepEqual(r, { ok: false, reason: "Sign-in didn't finish: boom" });
 		assert.deepEqual(accountDirs(), []);
 		assert.equal(existsSync(acc.registryPath(root)), false);
 	});
 
 	it("a cancelled sign-in says cancelled", async () => {
-		const r = await makeService({ startSignin: () => ({ done: Promise.resolve({ ok: false, reason: "cancelled", cancelled: true }), cancel() {} }) }).add("work");
+		const r = await makeService({ startSignin: () => ({ done: Promise.resolve({ ok: false, reason: "cancelled", cancelled: true, codeSent: true }), cancel() {} }) }).add("work");
 		assert.deepEqual(r, { ok: false, reason: "cancelled" });
+	});
+
+	it("a code Claude turns down starts a new sign-in for the same account, keeping it", async () => {
+		const results = [
+			{ ok: false, reason: "OAuth error: Invalid code", cancelled: false, codeSent: true },
+			{ ok: true, rewritten: false, opened: false },
+		];
+		const seen = [], handed = [];
+		const service = makeService({ startSignin: (a) => { seen.push(a); return { done: Promise.resolve(results.shift()), cancel() {} }; } });
+		const r = await service.add("work", (run, rejected) => handed.push([run, rejected]));
+		assert.equal(r.ok, true);
+		assert.equal(seen.length, 2);
+		assert.equal(seen[0], seen[1], "the second sign-in is for the same account");
+		assert.deepEqual(handed.map(([, rejected]) => rejected), [undefined, "OAuth error: Invalid code"]);
+		assert.notEqual(handed[0][0], handed[1][0]);
+		assert.deepEqual(acc.loadRegistry(root).registry.accounts.map((a) => a.name), ["default", "work"]);
+		assert.deepEqual({ rewritten: r.value.rewritten, opened: r.value.opened }, { rewritten: false, opened: false });
 	});
 
 	it("a sign-in that leaves no login fails and cleans up", async () => {
