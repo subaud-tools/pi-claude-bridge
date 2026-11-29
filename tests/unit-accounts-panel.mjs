@@ -11,6 +11,20 @@ const { BOX_WIDTH, renderBox } = await import("../src/panel-box.js");
 const plain = { fg: (_c, t) => t, bold: (t) => t };
 const ENTER = "\r", ESC = "\x1b", DOWN = "\x1b[B", UP = "\x1b[A";
 const LAUNCH = { id: "launch", name: "default", configDir: null };
+const LINK = `https://claude.ai/logout?returnTo=${encodeURIComponent("/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference&code_challenge=Xk2q9Lz8wPq0aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u&code_challenge_method=S256&state=Yz3w8Kp1mN2bV4cX5zL6kJ7hG8fD9sA0qW1eR2tY3uI")}`;
+
+// A sign-in run the test drives: link() hands the link to the panel, codes holds what it sent.
+function fakeRun() {
+	const listeners = [];
+	const run = {
+		codes: [], cancelled: false, done: new Promise(() => {}),
+		cancel() { run.cancelled = true; run.onCancel?.(); },
+		onLink(fn) { listeners.push(fn); },
+		sendCode(code) { run.codes.push(code); },
+		link(url = LINK) { for (const fn of listeners) fn(url); },
+	};
+	return run;
+}
 const WORK = { id: "a1b2c3d4", name: "work", configDir: "/tmp/accounts/a1b2c3d4" };
 
 function fakeService({ accounts = [LAUNCH, WORK], defaultId = "launch", activeId = "launch" } = {}) {
@@ -81,7 +95,7 @@ describe("rows", () => {
 		assert.match(text, /→ default\s+●\s+default@example\.com · Max/);
 		assert.match(text, /work\s+work@example\.com · Max\s+default/);
 		assert.match(text, /\+ Add account/);
-		assert.match(text, /↑↓ · enter use · a all · d default · esc close/);
+		assert.match(text, /j k move · space use · a all · d default · q close/);
 	});
 
 	it("shows a signed-out account as signed out", async () => {
@@ -166,29 +180,116 @@ describe("keys", () => {
 		await press(ESC);
 		assert.equal(isClosed(), true);
 	});
+
+	it("q closes", async () => {
+		const { press, isClosed } = await open(fakeService());
+		await press("q");
+		assert.equal(isClosed(), true);
+	});
+
+	it("j, k and space move and use without arrows or enter", async () => {
+		const state = fakeService();
+		const { press } = await open(state);
+		await press("j", "j", "k", " ");
+		assert.deepEqual(state.calls, [["switchTo", "work"]]);
+	});
 });
 
 describe("adding an account", () => {
-	it("asks for a name, waits for the browser, then reports the login", async () => {
+	it("asks for a name, shows the link and a code field, sends the code, then reports the login", async () => {
 		const state = fakeService();
-		let release, cancelled = false;
+		let release;
+		const run = fakeRun();
 		state.service.add = async (name, onStart) => {
-			onStart({ done: new Promise(() => {}), cancel() { cancelled = true; } });
+			onStart(run);
 			await new Promise((r) => { release = r; });
-			return { ok: true, value: { account: { id: "b2", name, configDir: "/tmp/b2" }, status: { loggedIn: true, email: "p@x.io", subscriptionType: "pro" }, rewritten: true } };
+			return { ok: true, value: { account: { id: "b2", name, configDir: "/tmp/b2" }, status: { loggedIn: true, email: "p@x.io", subscriptionType: "pro" }, rewritten: false, opened: false } };
 		};
-		const { panel, screen, press } = await open(state);
+		const { panel, screen, flat, press } = await open(state);
 		await press(DOWN, DOWN, ENTER);
 		assert.match(screen(), /Name for the new account/);
 		for (const k of "personal") panel.handleInput(k);
 		panel.handleInput(ENTER);
 		await new Promise((r) => setImmediate(r));
-		assert.match(screen(), /waiting for browser sign-in…/);
-		assert.match(screen(), /esc cancel/);
+		assert.match(screen(), /Sign in personal/);
+		assert.match(screen(), /getting the sign-in link…/);
+		assert.match(screen(), /enter send code · q cancel/);
+		const before = panel.render(120).length;
+		run.link();
+		const text = screen();
+		assert.doesNotMatch(text, /getting the sign-in link/);
+		assert.match(flat(), /Open this link on any device signed in to the account you want:/);
+		assert.match(flat(), /If Claude's page shows a code, paste it here and press enter:/);
+		// The whole link is on the screen, a line at a time, each line a hyperlink to all of it.
+		const shown = panel.render(120).filter((l) => l.includes("\x1b]8;;")).map((l) => l.replace(/\x1b\]8;;[^\x07]*\x07/g, "").replace(/^│\s*|\s*│$/g, "")).join("");
+		assert.equal(shown, LINK);
+		assert.ok(panel.render(120).some((l) => l.includes(`\x1b]8;;${LINK}\x07`)));
+		for (const line of panel.render(120)) assert.equal(visibleWidth(line), BOX_WIDTH);
+		assert.equal(panel.render(120).length, before, "the screen keeps its height when the link arrives");
+		for (const k of [..." abc-123 ", ENTER]) panel.handleInput(k);
+		assert.deepEqual(run.codes, ["abc-123"]);
+		assert.match(screen(), /checking the code…/);
 		release();
 		await panel.idle();
 		assert.match(screen(), /✓ Signed in personal as p@x\.io\./);
-		assert.equal(cancelled, false);
+		assert.doesNotMatch(flat(), /without the sign-out step/, "no note where the open stand-in never ran");
+		assert.equal(run.cancelled, false);
+	});
+
+	it("q cancels while the code field is empty, and is typed once it isn't", async () => {
+		const state = fakeService();
+		const run = fakeRun();
+		state.service.add = (name, onStart) => new Promise((resolve) => {
+			run.onCancel = () => resolve({ ok: false, reason: "cancelled" });
+			onStart(run);
+		});
+		const { panel, screen, press } = await open(state);
+		await press(DOWN, DOWN, ENTER);
+		for (const k of "work2") panel.handleInput(k);
+		panel.handleInput(ENTER);
+		await new Promise((r) => setImmediate(r));
+		run.link();
+		panel.handleInput("x");
+		panel.handleInput("q");
+		assert.equal(run.cancelled, false);
+		assert.match(screen(), /xq/);
+		panel.handleInput("\x7f");
+		panel.handleInput("\x7f");
+		await press("q");
+		assert.equal(run.cancelled, true);
+		assert.match(screen(), /Sign-in cancelled\./);
+	});
+
+	it("a code Claude turns down shows its reason with the new link and an empty field", async () => {
+		const state = fakeService();
+		const first = fakeRun(), second = fakeRun();
+		let release;
+		state.service.add = async (name, onStart) => {
+			onStart(first);
+			await new Promise((r) => { release = r; });
+			onStart(second, "OAuth error: Invalid code");
+			return new Promise(() => {});
+		};
+		const { panel, screen, flat, press } = await open(state);
+		await press(DOWN, DOWN, ENTER);
+		for (const k of "work3") panel.handleInput(k);
+		panel.handleInput(ENTER);
+		await new Promise((r) => setImmediate(r));
+		first.link();
+		const height = panel.render(120).length;
+		for (const k of "wrong") panel.handleInput(k);
+		panel.handleInput(ENTER);
+		release();
+		await new Promise((r) => setImmediate(r));
+		assert.match(flat(), /✗ Claude didn't accept that code: OAuth error: Invalid code/);
+		assert.match(screen(), /getting the sign-in link…/);
+		assert.doesNotMatch(screen(), /wrong|checking the code/);
+		second.link(LINK.replace("Yz3w", "Qq9w"));
+		assert.match(flat(), /Qq9w/);
+		assert.equal(panel.render(120).length, height);
+		for (const k of [..."right", ENTER]) panel.handleInput(k);
+		assert.deepEqual(second.codes, ["right"]);
+		assert.deepEqual(first.codes, ["wrong"]);
 	});
 
 	it("esc while waiting cancels the sign-in", async () => {
@@ -196,7 +297,7 @@ describe("adding an account", () => {
 		let finish;
 		state.service.add = (name, onStart) => new Promise((resolve) => {
 			finish = resolve;
-			onStart({ done: new Promise(() => {}), cancel() { resolve({ ok: false, reason: "cancelled" }); } });
+			onStart({ ...fakeRun(), cancel() { resolve({ ok: false, reason: "cancelled" }); } });
 		});
 		const { panel, screen, press } = await open(state);
 		await press(DOWN, DOWN, ENTER);
@@ -210,7 +311,7 @@ describe("adding an account", () => {
 
 	it("notes when the browser opened without the sign-out step", async () => {
 		const state = fakeService();
-		state.service.add = async (name) => ({ ok: true, value: { account: { id: "b2", name, configDir: "/tmp/b2" }, status: { loggedIn: true, email: "p@x.io" }, rewritten: false } });
+		state.service.add = async (name) => ({ ok: true, value: { account: { id: "b2", name, configDir: "/tmp/b2" }, status: { loggedIn: true, email: "p@x.io" }, rewritten: false, opened: true } });
 		const { panel, flat, press } = await open(state);
 		await press(DOWN, DOWN, ENTER);
 		for (const k of "p2") panel.handleInput(k);
