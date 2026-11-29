@@ -194,9 +194,9 @@ export class AccountsPanel implements Component {
 
 	#help(): string {
 		const account = this.#accounts[this.#selected];
-		if (!account) return "Sign in another Claude account in your browser. The browser is signed out of claude.ai first.";
+		if (!account) return "Sign in another Claude account: open the link shown on any device and paste back the code. The link signs claude.ai out first.";
 		const status = this.#status.get(account.id);
-		if (status && status !== "loading" && !status.loggedIn) return "Signed out. Enter signs this account in again in your browser.";
+		if (status && status !== "loading" && !status.loggedIn) return "Signed out. Space signs this account in again.";
 		return `This session uses ${this.#o.service.active().name}. Enter switches this session; a switches every session; d sets default; r renames; x removes.`;
 	}
 
