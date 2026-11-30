@@ -45,7 +45,7 @@ function fakeService({ accounts = [LAUNCH, WORK], defaultId = "launch", activeId
 	return state;
 }
 
-async function open(state, statuses = {}) {
+async function open(state, statuses = {}, extra = {}) {
 	let closed = false;
 	const panel = new AccountsPanel({
 		service: state.service,
@@ -53,6 +53,7 @@ async function open(state, statuses = {}) {
 		theme: plain,
 		requestRender: () => {},
 		onClose: () => { closed = true; },
+		...extra,
 	});
 	await panel.idle();
 	const screen = (width = 100) => panel.render(width).join("\n");
@@ -213,7 +214,7 @@ describe("adding an account", () => {
 		await new Promise((r) => setImmediate(r));
 		assert.match(screen(), /Sign in personal/);
 		assert.match(screen(), /getting the sign-in link…/);
-		assert.match(screen(), /enter send code · q cancel/);
+		assert.match(screen(), /enter send code · c copy link · q cancel/);
 		const before = panel.render(120).length;
 		run.link();
 		const text = screen();
@@ -234,6 +235,33 @@ describe("adding an account", () => {
 		assert.match(screen(), /✓ Signed in personal as p@x\.io\./);
 		assert.doesNotMatch(flat(), /without the sign-out step/, "no note where the open stand-in never ran");
 		assert.equal(run.cancelled, false);
+	});
+
+	it("c copies the link while the code field is empty, and is typed once it isn't", async () => {
+		const state = fakeService();
+		const run = fakeRun();
+		state.service.add = (name, onStart) => new Promise((resolve) => {
+			run.onCancel = () => resolve({ ok: false, reason: "cancelled" });
+			onStart(run);
+		});
+		const copied = [];
+		const { panel, screen, flat, press } = await open(state, {}, { copy: (text) => copied.push(text) });
+		await press(DOWN, DOWN, ENTER);
+		for (const k of "work2") panel.handleInput(k);
+		panel.handleInput(ENTER);
+		await new Promise((r) => setImmediate(r));
+		panel.handleInput("c");
+		assert.deepEqual(copied, [], "nothing to copy before the link arrives");
+		run.link();
+		assert.match(screen(), /c copy link/);
+		panel.handleInput("c");
+		assert.deepEqual(copied, [LINK]);
+		assert.match(flat(), /Link copied/);
+		panel.handleInput("x");
+		panel.handleInput("c");
+		assert.deepEqual(copied, [LINK]);
+		assert.match(screen(), /xc/);
+		await press("\x1b");
 	});
 
 	it("q cancels while the code field is empty, and is typed once it isn't", async () => {

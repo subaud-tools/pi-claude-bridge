@@ -117,7 +117,7 @@ describe("subcommands", () => {
 		assert.deepEqual(h.notes.at(-1), ["custom", "panel"]);
 		const screen = () => h.panels[0].render(100).join("\n");
 		assert.match(screen(), /Sign in personal/);
-		assert.match(screen(), /enter send code · q cancel/);
+		assert.match(screen(), /enter send code · c copy link · q cancel/);
 		link("https://claude.ai/logout?returnTo=x");
 		assert.match(screen(), /https:\/\/claude\.ai\/logout\?returnTo=x/);
 	});
