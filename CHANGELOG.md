@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Fix: copy the sign-in link with c** — the wrapped link was hard to tap in a browser terminal; c puts it on the clipboard with OSC 52.
 - **Fix: /claude-account sign-in without a local browser** — the panel shows Claude's sign-in link and takes the code back, and closes with q.
 
 ## 0.13.2 — 2026-11-30
