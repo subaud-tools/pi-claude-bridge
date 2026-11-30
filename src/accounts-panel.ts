@@ -14,7 +14,8 @@ export interface AccountsPanelOptions {
 	service: PanelService;
 	readStatus(account: Account): Promise<AuthStatus>;
 	theme: PanelTheme;
-	requestRender(): void;
+	/** force: redraw the whole screen, for when the panel's height changes. */
+	requestRender(force?: boolean): void;
 	onClose(): void;
 	/** Open straight at the signing-in screen for a new account of this name. */
 	startAdd?: string;
@@ -333,9 +334,17 @@ export class AccountsPanel implements Component {
 			run.onLink((url) => {
 				if (this.#signin !== run) return;
 				this.#link = url;
+				this.#o.requestRender(true);
+			});
+			run.onReply((text) => {
+				if (this.#signin !== run) return;
+				this.#checking = false;
+				input.setValue("");
+				this.#message = { kind: "error", text };
 				this.#o.requestRender();
 			});
-			this.#o.requestRender();
+			// The panel grows for the link: redraw it whole, so no stale rows are left.
+			this.#o.requestRender(true);
 		};
 	}
 
@@ -371,7 +380,7 @@ export class AccountsPanel implements Component {
 	#track(work: Promise<void>): void {
 		const settled = work.catch(() => {
 			this.#message = { kind: "error", text: "Something went wrong; nothing was changed." };
-		}).finally(() => this.#o.requestRender());
+		}).finally(() => this.#o.requestRender(true));
 		this.#pending = Promise.all([this.#pending, settled]).then(() => {});
 	}
 }
