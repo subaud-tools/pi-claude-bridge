@@ -38,7 +38,14 @@ export interface SigninRun {
 	onLink(listener: (url: string) => void): void;
 	/** Pass the code Claude's page gave to Claude Code's input. */
 	sendCode(code: string): void;
+	/** What Claude Code says after a code when it keeps running to ask again
+	 *  (a code with no #): the code was not taken, and it waits for another. */
+	onReply(listener: (text: string) => void): void;
 }
+
+// How long output after a code must stand with Claude Code still running before it
+// counts as asking again, so what it prints on its way to exiting is not a reply.
+const REPLY_SETTLE_MS = 400;
 
 export interface SigninOptions {
 	claudeBin?: string;
@@ -128,11 +135,25 @@ export function startSignin(account: Account, opts: SigninOptions = {}): SigninR
 	let head = "";
 	let link: string | undefined;
 	const listeners: Array<(url: string) => void> = [];
+	const replyListeners: Array<(text: string) => void> = [];
+	let afterCode = "";
+	let replyTimer: NodeJS.Timeout | undefined;
+	let exited = false;
 	// detached: its own process group, so cancel() also stops what it started.
 	const child = spawn(opts.claudeBin ?? "claude", ["auth", "login", "--claudeai"], { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
 	const keep = (data: Buffer) => {
 		const text = data.toString();
 		output = (output + text).slice(-4000);
+		if (codeSent) {
+			afterCode = (afterCode + text).slice(-4000);
+			clearTimeout(replyTimer);
+			replyTimer = setTimeout(() => {
+				const reply = lastLine(afterCode);
+				afterCode = "";
+				if (exited || cancelled || !reply) return;
+				for (const listener of replyListeners) listener(reply);
+			}, REPLY_SETTLE_MS);
+		}
 		if (link !== undefined || head.length > 64_000) return;
 		head += text;
 		link = findSigninLink(head);
@@ -155,6 +176,8 @@ export function startSignin(account: Account, opts: SigninOptions = {}): SigninR
 			};
 			child.on("error", (error) => finish({ ok: false, reason: error.message, cancelled: false, codeSent }));
 			child.on("exit", (code, signal) => {
+				exited = true;
+				clearTimeout(replyTimer);
 				const opened = existsSync(log);
 				const rewritten = opened && readFileSync(log, "utf8").includes('"rewritten":true');
 				if (cancelled) finish({ ok: false, reason: "cancelled", cancelled: true, codeSent });
@@ -175,7 +198,11 @@ export function startSignin(account: Account, opts: SigninOptions = {}): SigninR
 		sendCode(code) {
 			if (!child.stdin || child.stdin.destroyed) return;
 			codeSent = true;
+			afterCode = "";
 			child.stdin.write(`${code}\n`);
+		},
+		onReply(listener) {
+			replyListeners.push(listener);
 		},
 	};
 	running.add(run);

@@ -166,6 +166,35 @@ describe("startSignin with no browser opener (link and code)", () => {
 		} finally { s.cleanup(); }
 	});
 
+	it("a code Claude asks again for (it keeps running) is heard through onReply, and the next code still works", async () => {
+		const s = sandbox();
+		try {
+			const seen = join(s.dir, "seen");
+			// Claude Code 2.1.332 on a code with no #: one line with no newline, then it reads again.
+			const claudeBin = s.script("claude", [
+				`printf "If the browser didn't open, visit:\\n${URL}\\n"`,
+				`printf 'Paste code here if prompted > '`,
+				`read code`,
+				`printf "That doesn't look like the full code. Copy all of it, including the # in the middle."`,
+				`read code`,
+				`printf '%s' "$code" > "${seen}"`,
+				`echo "Login successful."`,
+				`exit 0`,
+			].join("\n"));
+			const run = signin.startSignin(LAUNCH, { claudeBin, openBin: s.openBin });
+			const replies = [];
+			run.onReply((text) => replies.push(text));
+			await new Promise((resolve) => run.onLink(resolve));
+			run.sendCode("wrong");
+			await waitUntil(() => replies.length > 0);
+			assert.deepEqual(replies, ["That doesn't look like the full code. Copy all of it, including the # in the middle."]);
+			run.sendCode("good#code");
+			assert.deepEqual(await run.done, { ok: true, rewritten: false, opened: false });
+			assert.equal(readFileSync(seen, "utf8"), "good#code");
+			assert.equal(replies.length, 1, "what Claude prints on its way to exiting is not a reply");
+		} finally { s.cleanup(); }
+	});
+
 	it("a link that isn't a sign-in URL is passed on as printed", async () => {
 		const s = sandbox();
 		try {

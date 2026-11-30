@@ -239,7 +239,7 @@ export function registerAccounts(pi: ExtensionAPI, deps: AccountsWiringDeps = {}
 				service,
 				readStatus,
 				theme,
-				requestRender: () => tui.requestRender(),
+				requestRender: (force) => tui.requestRender(force),
 				onClose: () => done(undefined),
 				startAdd,
 			}),
