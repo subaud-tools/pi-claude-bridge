@@ -18,6 +18,13 @@ export interface AccountsPanelOptions {
 	onClose(): void;
 	/** Open straight at the signing-in screen for a new account of this name. */
 	startAdd?: string;
+	/** Put text on the clipboard; defaults to an OSC 52 copy, which reaches a
+	 *  browser terminal's device through tmux (billet sets set-clipboard on). */
+	copy?(text: string): void;
+}
+
+function osc52(text: string): void {
+	process.stdout.write(`\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`);
 }
 
 type Mode = "list" | "name" | "rename" | "confirmRemove" | "signingIn";
@@ -35,7 +42,7 @@ const FOOTERS: Record<Mode, string> = {
 	name: "enter save · esc back",
 	rename: "enter save · esc back",
 	confirmRemove: "y remove · any other key keeps it",
-	signingIn: "enter send code · q cancel",
+	signingIn: "enter send code · c copy link · q cancel",
 };
 const OPEN_LINK = "Open this link on any device signed in to the account you want:";
 const PASTE_CODE = "If Claude's page shows a code, paste it here and press enter:";
@@ -125,9 +132,15 @@ export class AccountsPanel implements Component {
 			return;
 		}
 		if (this.#mode === "signingIn") {
-			// q cancels unless it is part of a code being typed.
-			if (escape || (data === "q" && (this.#checking || !this.#input?.getValue()))) this.#signin?.cancel();
-			else if (!this.#checking) this.#input?.handleInput(data);
+			// q cancels and c copies the link unless they are part of a code being typed.
+			const empty = this.#checking || !this.#input?.getValue();
+			if (escape || (data === "q" && empty)) this.#signin?.cancel();
+			else if (data === "c" && empty) {
+				if (this.#link) {
+					(this.#o.copy ?? osc52)(this.#link);
+					this.#message = { kind: "ok", text: "Link copied: paste it into your browser." };
+				}
+			} else if (!this.#checking) this.#input?.handleInput(data);
 			this.#o.requestRender();
 			return;
 		}
