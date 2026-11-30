@@ -16,12 +16,15 @@ const LINK = `https://claude.ai/logout?returnTo=${encodeURIComponent("/oauth/aut
 // A sign-in run the test drives: link() hands the link to the panel, codes holds what it sent.
 function fakeRun() {
 	const listeners = [];
+	const replies = [];
 	const run = {
 		codes: [], cancelled: false, done: new Promise(() => {}),
 		cancel() { run.cancelled = true; run.onCancel?.(); },
 		onLink(fn) { listeners.push(fn); },
+		onReply(fn) { replies.push(fn); },
 		sendCode(code) { run.codes.push(code); },
 		link(url = LINK) { for (const fn of listeners) fn(url); },
+		reply(text) { for (const fn of replies) fn(text); },
 	};
 	return run;
 }
@@ -261,6 +264,29 @@ describe("adding an account", () => {
 		panel.handleInput("c");
 		assert.deepEqual(copied, [LINK]);
 		assert.match(screen(), /xc/);
+		await press("\x1b");
+	});
+
+	it("when Claude asks again for the code, the field comes back with what it said", async () => {
+		const state = fakeService();
+		const run = fakeRun();
+		state.service.add = (name, onStart) => new Promise((resolve) => {
+			run.onCancel = () => resolve({ ok: false, reason: "cancelled" });
+			onStart(run);
+		});
+		const { panel, screen, flat, press } = await open(state);
+		await press(DOWN, DOWN, ENTER);
+		for (const k of "work2") panel.handleInput(k);
+		panel.handleInput(ENTER);
+		await new Promise((r) => setImmediate(r));
+		run.link();
+		for (const k of [..."wrong", ENTER]) panel.handleInput(k);
+		assert.match(screen(), /checking the code…/);
+		run.reply("That doesn't look like the full code.");
+		assert.doesNotMatch(screen(), /checking the code…/);
+		assert.match(flat(), /That doesn't look like the full code\./);
+		for (const k of [..."good#code", ENTER]) panel.handleInput(k);
+		assert.deepEqual(run.codes, ["wrong", "good#code"]);
 		await press("\x1b");
 	});
 
