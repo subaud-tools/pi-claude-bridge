@@ -343,9 +343,18 @@ const overageStateByAccount = new Map<string, { active: boolean; resetsAt?: numb
 
 const DEFAULT_OVERAGE_ACCOUNT = "__default__";
 
-/** Reset the remembered overage activity and reset times for every account. Test-only. */
+/** Per account: whether its most recent complete snapshot had a five_hour or seven_day plan
+ *  window. A consumption (enterprise) account has neither; absent means not yet known. */
+const planWindowsByAccount = new Map<string, boolean>();
+
+export function accountHasPlanWindows(accountId: string): boolean | undefined {
+	return planWindowsByAccount.get(accountId);
+}
+
+/** Reset the remembered overage activity, reset times and plan windows for every account. Test-only. */
 export function __resetOverageActivityForTest(): void {
 	overageStateByAccount.clear();
+	planWindowsByAccount.clear();
 }
 
 function setOverageActive(accountId: string, active: boolean): void {
@@ -382,6 +391,7 @@ export function snapshotFromClaudeUsage(
 		throw new Error("Claude usage response did not include plan rate limits.");
 	}
 	const rateLimits = payload.rate_limits;
+	planWindowsByAccount.set(accountId, rateLimits.five_hour != null || rateLimits.seven_day != null);
 	const windows: NormalizedUsageWindow[] = [];
 
 	for (const [key, metadata] of Object.entries(ACCOUNT_WINDOWS)) {

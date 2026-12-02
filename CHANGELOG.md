@@ -6,6 +6,7 @@
 - **Fix: no 400 loop when the last turn converts to nothing (#248)** — A rebuilt session whose tail was thinking from another provider, or a reply cut off mid-thought, ended on a placeholder the API rejects, and every retry failed the same way. That turn is now dropped, in the provider and in AskClaude. Thanks @vnetmx.
 - **Add: `provider.disableAllHooks` (#269, #317)** — Stops Claude Code from running your `~/.claude/settings.json` and plugin hooks inside bridge turns, for setups where a pi extension runs them instead. Thanks @novarii and @voiji.
 - **Add: `provider.userSettings: false` skips `~/.claude/settings.json` (#252)** — Claude Code then runs bridge turns without the user's hooks, plugins, `env` and `apiKeyHelper`; defaults to `true` for backward compatibility. Thanks @Nyuuk.
+- **Fix: no Extra Usage billing warning on accounts with no plan windows** — consumption (Enterprise) accounts bill every request to Extra Usage, so the third-party-prompt warning now shows only once the account's usage shows 5h/7d plan windows (or can't be read).
 - **Fix: sign-in no longer sticks on "checking the code"** — when Claude asks again for a code (one with no #), the panel shows what it said and gives the field back; the panel redraws whole when it grows for the link.
 - **Fix: copy the sign-in link with c** — the wrapped link was hard to tap in a browser terminal; c puts it on the clipboard with OSC 52.
 - **Fix: /claude-account sign-in without a local browser** — the panel shows Claude's sign-in link and takes the code back, and closes with q.
