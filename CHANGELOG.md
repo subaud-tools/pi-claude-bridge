@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Fix: no Extra Usage billing warning on accounts with no plan windows** — consumption (Enterprise) accounts bill every request to Extra Usage, so the third-party-prompt warning now shows only once the account's usage shows 5h/7d plan windows (or can't be read).
 - **Fix: sign-in no longer sticks on "checking the code"** — when Claude asks again for a code (one with no #), the panel shows what it said and gives the field back; the panel redraws whole when it grows for the link.
 - **Fix: copy the sign-in link with c** — the wrapped link was hard to tap in a browser terminal; c puts it on the clipboard with OSC 52.
 - **Fix: /claude-account sign-in without a local browser** — the panel shows Claude's sign-in link and takes the code back, and closes with q.

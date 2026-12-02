@@ -888,6 +888,80 @@ describe("consumption accounts and overage (fixtures.json)", () => {
 			acc.resetAccountStateForTest();
 		}
 	});
+
+	// The enterprise overage event has the shape of a subscription request billed to Extra Usage
+	// with no plan limit reached; only the account's usage tells the two apart.
+	async function billedWarnings(usage, run) {
+		clearBus();
+		__test.setUsageControlQuery(() => ({
+			usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: usage,
+			close() {},
+		}));
+		acc.resetAccountStateForTest();
+		const account = { id: "c33cb52c", name: "fundamental", configDir: "/tmp/accounts/c33cb52c" };
+		acc.setActiveAccount(account);
+		const handlers = activateHarness();
+		const notices = [];
+		handlers.get("session_start")({ reason: "startup" }, {
+			...sessionContext(process.cwd(), "billed-session"),
+			ui: { notify: (message) => notices.push(message) },
+		});
+		const warnings = () => notices.filter((n) => n.includes("billed to Extra Usage")).length;
+		try {
+			await run({ account, warnings, query: () => consume([
+				{ type: "rate_limit_event", rate_limit_info: OVERAGE_EVENT_ENTERPRISE },
+				{ type: "rate_limit_event", rate_limit_info: OVERAGE_EVENT_ENTERPRISE },
+			]) });
+		} finally {
+			handlers.get("session_shutdown")({}, sessionContext(process.cwd(), "shutdown-session"));
+			__test.setUsageControlQuery();
+			__test.resetOverageRefreshDebounceForTest();
+			acc.resetAccountStateForTest();
+		}
+	}
+
+	it("no Extra Usage warning on an account known to have no plan windows", async () => {
+		await billedWarnings(async () => ENTERPRISE_FUNDAMENTAL, async ({ account, warnings, query }) => {
+			usageBus.snapshotFromClaudeUsage(ENTERPRISE_FUNDAMENTAL, Date.now(), account.id);
+			await query();
+			await __test.waitForOverageRefresh(account.id);
+			assert.equal(warnings(), 0);
+		});
+	});
+
+	it("one Extra Usage warning per query on an account known to have plan windows", async () => {
+		await billedWarnings(async () => MAX_WORKSHOP, async ({ account, warnings, query }) => {
+			usageBus.snapshotFromClaudeUsage(MAX_WORKSHOP, Date.now(), account.id);
+			await query();
+			await query();
+			await __test.waitForOverageRefresh(account.id);
+			assert.equal(warnings(), 2);
+		});
+	});
+
+	for (const [usage, expected] of [[ENTERPRISE_FUNDAMENTAL, 0], [MAX_WORKSHOP, 1]]) {
+		it(`an account not yet known waits for its usage refresh and follows it (${usage.subscription_type}: ${expected} warning)`, async () => {
+			let answer;
+			const answered = new Promise((resolve) => { answer = resolve; });
+			await billedWarnings(() => answered, async ({ account, warnings, query }) => {
+				await query();
+				assert.equal(warnings(), 0, "the query finished without waiting for the refresh");
+				answer(usage);
+				await __test.waitForOverageRefresh(account.id);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.equal(warnings(), expected);
+			});
+		});
+	}
+
+	it("warns when the usage refresh fails and the account stays unknown", async () => {
+		await billedWarnings(async () => { throw new Error("usage control failed"); }, async ({ account, warnings, query }) => {
+			await query();
+			await __test.waitForOverageRefresh(account.id);
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(warnings(), 1);
+		});
+	});
 });
 
 describe("standalone provider warning policy", () => {
