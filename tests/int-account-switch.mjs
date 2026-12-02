@@ -39,7 +39,7 @@ test("a session keeps its history across an account switch", { skip: !SECOND && 
 		const second = await harness.promptAndWait("What was the access code? Reply with the code only.");
 		assert.match(second, new RegExp(CODE), "history survived the switch");
 		const debug = readFileSync(harness.DEBUG_LOG, "utf8");
-		assert.match(debug, /rotated-account/, "the switch rebuilt the session");
+		assert.match(debug, /sync: account changed; importing pi history/, "the switch rebuilt the session");
 		assert.ok(debug.includes(`claudeDir=${SECOND}`), "the rebuilt session lives in the second account's folder");
 	} finally {
 		harness.stop();

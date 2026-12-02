@@ -23,7 +23,7 @@ const history = () => [
 ];
 const PI = "pi-account-routing";
 // Upstream's sync signature: (messages, cwd, toolNames, model, piSessionId, traceCallId, promptDigest, claudeDir).
-const sync = (cwd, claudeDir) => __test.syncSharedSession(history(), cwd, new Map(), "", PI, undefined, "", claudeDir);
+const sync = (cwd, claudeDir) => __test.syncSharedSession(history(), cwd, new Map(), "", PI, undefined, "", undefined, claudeDir);
 
 /** A session recorded under claudeDir, registered as the pi session's mirror. */
 function seed(cwd, claudeDir) {
@@ -77,11 +77,11 @@ describe("session placement follows the account", () => {
 		} finally { for (const d of [cwd, dirA, dirB]) rmSync(d, { recursive: true, force: true }); }
 	});
 
-	it("builds a side request's session in the active account's folder", () => {
+	it("builds an unattributed call's session in the active account's folder", () => {
 		const cwd = temp("route-cwd-"), dirB = temp("route-b-");
 		try {
 			acc.setActiveAccount({ id: "b1", name: "b", configDir: dirB });
-			// A side request syncs with no pi session id (see unit-side-request.mjs).
+			// A call that carries no pi session id syncs with piSessionId null.
 			const id = __test.syncSharedSession(history(), cwd, new Map(), "", null, undefined, "").sessionId;
 			assert.equal(openSession({ sessionId: id, projectPath: cwd, claudeDir: dirB }).messages.length, 2);
 		} finally { for (const d of [cwd, dirB]) rmSync(d, { recursive: true, force: true }); }
@@ -89,6 +89,29 @@ describe("session placement follows the account", () => {
 });
 
 describe("child environment and errors follow the account", () => {
+	it("a direct pi-ai call (upstream's isolated path) runs under the active account", async () => {
+		const dirB = "/tmp/accounts/b1";
+		acc.setActiveAccount({ id: "b1", name: "b", configDir: dirB });
+		const launches = [];
+		__test.setQuery(({ options }) => {
+			launches.push(options);
+			const q = (async function* () { yield { type: "result", subtype: "success", is_error: false, result: "ok" }; })();
+			q.interrupt = async () => {};
+			q.close = () => {};
+			return q;
+		});
+		try {
+			const model = { id: "claude-haiku-4-5", api: "claude-bridge", provider: "claude-bridge", reasoning: false, input: ["text"], contextWindow: 200_000, maxTokens: 64_000 };
+			const context = { systemPrompt: "Answer.", messages: [{ role: "user", content: [{ type: "text", text: "go" }], timestamp: 0 }] };
+			const result = await __test.streamDirectCall(model, context, {}).result();
+			assert.equal(result.stopReason, "stop", result.errorMessage);
+			assert.equal(launches[0].env.CLAUDE_CONFIG_DIR, dirB, "the isolated child logs in as the active account");
+			assert.equal(launches[0].env.MUSTER_HOOK_DISABLE, "1");
+		} finally {
+			__test.setQuery(null);
+		}
+	});
+
 	it("the usage refresh applies the active account at each refresh", async () => {
 		const dirB = "/tmp/accounts/b1";
 		acc.setActiveAccount({ id: "b1", name: "b", configDir: dirB });

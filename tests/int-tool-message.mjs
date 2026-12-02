@@ -35,7 +35,12 @@ describe("tool-message integration", () => {
 		assert.ok(completed.length > 0, "no completed query in debug log — the query never completed");
 		const id = targets.at(-1);
 		assert.ok(id.startsWith(completed.at(-1)), `last completed query ${completed.at(-1)} is not the last synced session ${id}`);
-		const file = `${getProjectDir(harness.DIR)}/${id}.jsonl`;
+		// The bridge logs where it put the transcript when it creates it: under the
+		// active account's config dir, which is not always the default one
+		// getProjectDir() assumes. A reused session was created by an earlier test,
+		// so look through the whole log, not this test's slice.
+		const logged = [...readFileSync(DEBUG_LOG, "utf8").matchAll(/jsonlPath=(\S+\.jsonl)/g)].map((m) => m[1]).filter((path) => path.endsWith(`/${id}.jsonl`)).at(-1);
+		const file = logged ?? `${getProjectDir(harness.DIR)}/${id}.jsonl`;
 		assert.ok(existsSync(file), `no session file ${file}`);
 		return file;
 	}

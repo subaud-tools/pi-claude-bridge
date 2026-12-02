@@ -7,7 +7,7 @@ import { dirname } from "node:path";
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import { sanitizeToolId } from "./convert.js";
 import { digestMessage } from "./message-digests.js";
-import { validateRecording, type Recording, type SessionState } from "./session-sync.js";
+import { recordedClaudeDir, validateRecording, type Recording, type SessionState } from "./session-sync.js";
 
 const AUDIT = new Set(["api-request", "api-request-shape", "api-request-blob"]);
 type RecordEntry = JsonlRecord & { uuid?: string; parentUuid?: string | null; attachment?: { type: string; source_uuid?: string } };
@@ -16,8 +16,8 @@ const chainEntry = (record: RecordEntry): boolean => ["user", "assistant", "atta
 /** A record is committed by its terminating newline. Every terminated line
  * parses strictly; only an unterminated final line that fails to parse is an
  * append a crash cut short, and is not part of the transcript. */
-export function readTranscript(state: Pick<SessionState, "ccSessionId" | "cwd">): RecordEntry[] {
-	const text = readFileSync(getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR), "utf8");
+export function readTranscript(state: Pick<SessionState, "ccSessionId" | "cwd" | "claudeDir">): RecordEntry[] {
+	const text = readFileSync(getSessionPath(state.ccSessionId, state.cwd, recordedClaudeDir(state)), "utf8");
 	const end = text.lastIndexOf("\n") + 1;
 	const records = parseJsonl(text.slice(0, end));
 	if (text.slice(end).trim()) {

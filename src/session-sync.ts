@@ -20,6 +20,17 @@ export interface SessionState extends Recording {
 	 *  replays on every resume until a full import. */
 	promptDigest: string;
 	dirtyTail: boolean;
+	/** The Claude Code config directory this session's file lives under
+	 *  (undefined = the launch login's default). A turn under a different
+	 *  account cannot resume it, so syncSharedSession imports afresh in the new one. */
+	claudeDir?: string;
+}
+
+/** The Claude Code config directory a recorded session lives under: a state with no
+ *  claudeDir was recorded under the launch login, whose directory is the inherited
+ *  CLAUDE_CONFIG_DIR (or Claude Code's own default when that is unset). */
+export function recordedClaudeDir(state: Pick<SessionState, "claudeDir">): string | undefined {
+	return state.claudeDir ?? process.env.CLAUDE_CONFIG_DIR;
 }
 
 /** A recording that breaks the slot invariants; persisted state rejects only this. */
