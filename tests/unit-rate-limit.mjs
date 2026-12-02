@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { QueryContext } from "../src/query-state.js";
 import { rateLimitResponse } from "../src/rate-limit.js";
+import { getActiveAccount } from "../src/accounts.js";
 
 const mod = await import("../src/index.js");
 const { __test } = mod;
@@ -134,6 +135,10 @@ describe("consumeQuery forwarding rate_limit_event", () => {
 		__test.setPiUI({ notify: (message) => notices.push(message) });
 		try {
 			await replay([plan, billed, billed, exhausted], () => {});
+			// No usage is known for the account and no session can refresh it, so the
+			// warning follows the failed refresh.
+			await __test.waitForOverageRefresh(getActiveAccount().id);
+			await new Promise((resolve) => setImmediate(resolve));
 		} finally {
 			__test.setPiUI(null);
 		}
