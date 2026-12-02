@@ -31,6 +31,7 @@ import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, tra
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText as rawResultErrorText, stampedChildEnv } from "./cc-child.js";
 import {
+	accountHasPlanWindows,
 	isOverageEventMissingUtilization,
 	publishProviderUsage,
 	registerClaudeUsageAdapter,
@@ -166,6 +167,27 @@ function requestOverageRefresh(account: Account): void {
 	if (last !== undefined && now - last < OVERAGE_REFRESH_DEBOUNCE_MS) return;
 	lastOverageRefreshRequestedAt.set(account.id, now);
 	trackUsageRefresh(account.id, refreshAndPublishUsageForAccount(account));
+}
+
+/** A consumption (enterprise) account bills every request to Extra Usage, so the warning
+ *  is for accounts with plan windows only. Until the account's usage says which it is,
+ *  wait for a refresh in the background (never the stream) and warn unless it shows none. */
+function warnUnplannedOverage(account: Account): void {
+	const warn = () => piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
+	const hasPlanWindows = accountHasPlanWindows(account.id);
+	if (hasPlanWindows !== undefined) {
+		if (hasPlanWindows) warn();
+		return;
+	}
+	requestOverageRefresh(account);
+	const refresh = usageRefreshInFlight.get(account.id);
+	if (!refresh) {
+		warn();
+		return;
+	}
+	void refresh.then(() => {
+		if (accountHasPlanWindows(account.id) !== false) warn();
+	});
 }
 
 // Ours among pi-ai's api-provider registrations, so shutdown removes only the one
@@ -1728,22 +1750,22 @@ async function consumeQuery(
 			if (info) queryCtx.heldRateLimit = info;
 			await reportHeldRateLimit(queryCtx, model);
 			if (wasAborted() || queryCtx.discarded) break;
+			// The event belongs to the account this query started under, not whichever
+			// account is active now: the switch-all listener polls every 1s, so a user
+			// can switch mid-turn and an event from the old query must not land on the
+			// new account's meter.
+			const eventAccount = queryCtx.account ?? getActiveAccount();
 			// CC sets isUsingOverage only when a rejected plan window is served from Extra
 			// Usage; overageInUse alone means the request was billed there anyway.
 			if (info?.overageInUse === true && info.status !== "rejected" && info.isUsingOverage !== true
 				&& !extraUsageByChoice(model, longContextSettings) && !queryCtx.warnedUnplannedOverage) {
 				queryCtx.warnedUnplannedOverage = true;
-				piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
+				warnUnplannedOverage(eventAccount);
 			}
-			// The event belongs to the account this query started under, not whichever
-			// account is active now: the switch-all listener polls every 1s, so a user
-			// can switch mid-turn and an event from the old query must not land on the
-			// new account's meter.
 			if (info?.status === "rejected") {
 				// Held so the failure Claude Code sends next can be named as a rate limit.
 				queryCtx.rateLimitRejection = info;
 			}
-			const eventAccount = queryCtx.account ?? getActiveAccount();
 			// A consumption-account overage event with no utilization carries no usable money
 			// data (only a reset time, sometimes): remember the reset time if there is one, and
 			// ask for a full refresh instead of publishing an empty window.
