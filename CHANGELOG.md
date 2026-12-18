@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Fix: tools activated mid-turn never reached Claude (#125, issue #176)** — a tool that changes pi's active tools from inside a tool call (`tool_search` loading a deferred MCP tool, pi-web-access's `web_enable`) had no effect until the next user message. The bridge now updates its live MCP server, sends `tools/list_changed`, and holds the tool result until Claude Code has re-listed. Thanks @danth3b0t and @Piesson.
 - **Fix: no Extra Usage billing warning on accounts with no plan windows** — consumption (Enterprise) accounts bill every request to Extra Usage, so the third-party-prompt warning now shows only once the account's usage shows 5h/7d plan windows (or can't be read).
 - **Fix: sign-in no longer sticks on "checking the code"** — when Claude asks again for a code (one with no #), the panel shows what it said and gives the field back; the panel redraws whole when it grows for the link.
 - **Fix: copy the sign-in link with c** — the wrapped link was hard to tap in a browser terminal; c puts it on the clipboard with OSC 52.
