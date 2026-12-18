@@ -173,7 +173,13 @@ function requestOverageRefresh(account: Account): void {
  *  is for accounts with plan windows only. Until the account's usage says which it is,
  *  wait for a refresh in the background (never the stream) and warn unless it shows none. */
 function warnUnplannedOverage(account: Account): void {
-	const warn = () => piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
+	// Once per process (#315), counted only when shown: an account with no plan
+	// windows must not use up the warning for a plan account switched to later.
+	const warn = () => {
+		if (warnedUnplannedOverage) return;
+		warnedUnplannedOverage = true;
+		piUI?.notify(`Claude Code request billed to Extra Usage: ${THIRD_PARTY_SUSPECT}, or this model needs usage credits on your plan`, "warning");
+	};
 	const hasPlanWindows = accountHasPlanWindows(account.id);
 	if (hasPlanWindows !== undefined) {
 		if (hasPlanWindows) warn();
@@ -1831,7 +1837,6 @@ async function consumeQuery(
 			// Usage; overageInUse alone means the request was billed there anyway.
 			if (info?.overageInUse === true && info.status !== "rejected" && info.isUsingOverage !== true
 				&& !extraUsageByChoice(model, longContextSettings) && !warnedUnplannedOverage) {
-				warnedUnplannedOverage = true;
 				warnUnplannedOverage(eventAccount);
 			}
 			if (info?.status === "rejected") {
