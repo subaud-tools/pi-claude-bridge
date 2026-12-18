@@ -898,6 +898,7 @@ describe("consumption accounts and overage (fixtures.json)", () => {
 			close() {},
 		}));
 		acc.resetAccountStateForTest();
+		__test.resetRateLimitWarn();
 		const account = { id: "c33cb52c", name: "fundamental", configDir: "/tmp/accounts/c33cb52c" };
 		acc.setActiveAccount(account);
 		const handlers = activateHarness();
@@ -929,13 +930,13 @@ describe("consumption accounts and overage (fixtures.json)", () => {
 		});
 	});
 
-	it("one Extra Usage warning per query on an account known to have plan windows", async () => {
+	it("one Extra Usage warning per process on an account known to have plan windows (#315)", async () => {
 		await billedWarnings(async () => MAX_WORKSHOP, async ({ account, warnings, query }) => {
 			usageBus.snapshotFromClaudeUsage(MAX_WORKSHOP, Date.now(), account.id);
 			await query();
 			await query();
 			await __test.waitForOverageRefresh(account.id);
-			assert.equal(warnings(), 2);
+			assert.equal(warnings(), 1);
 		});
 	});
 
