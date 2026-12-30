@@ -8,6 +8,7 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
+import { subscriptionSettings } from "./cc-child.js";
 
 export interface Config {
 	/** Removed: AskClaude is its own package. Read only to warn whoever still has it enabled. */
@@ -52,8 +53,12 @@ function tryParseJson(path: string): Partial<Config> {
 	}
 }
 
-export function claudeCodeSettings(provider: Config["provider"] = {}): { autoMemoryEnabled: boolean; disableAllHooks?: true } {
-	return { autoMemoryEnabled: provider.autoMemoryEnabled ?? false, ...(provider.disableAllHooks === true ? { disableAllHooks: true as const } : {}) };
+export function claudeCodeSettings(provider: Config["provider"] = {}): { autoMemoryEnabled: boolean; disableAllHooks?: true; env?: Record<string, string> } {
+	return {
+		autoMemoryEnabled: provider.autoMemoryEnabled ?? false,
+		...(provider.disableAllHooks === true ? { disableAllHooks: true as const } : {}),
+		...subscriptionSettings(),
+	};
 }
 
 /** Claude Code setting sources the provider query loads. Only the user's own settings, and
