@@ -52,6 +52,7 @@ import {
 	type Account,
 } from "./accounts.js";
 import { registerAccounts } from "./account-command.js";
+import { registerStartModel } from "./start-model.js";
 import {
 	notifyWithStandaloneSessionPolicy,
 	resetStandaloneWarningState,
@@ -2812,8 +2813,9 @@ async function refreshClaudeUsage(
 // --- Extension registration ---
 
 export default function (pi: ExtensionAPI) {
-	// First, so the bridge's own handlers are registered after it: some unit-test
+	// These first, so the bridge's own handlers are registered after them: some unit-test
 	// hosts keep only the last handler per event.
+	registerStartModel(pi);
 	registerAccounts(pi);
 	const config = loadConfig();
 	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);

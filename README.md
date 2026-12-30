@@ -43,6 +43,8 @@ Claude Mythos 5.2 and 5.1 are listed too (at the bottom), though pi-ai leaves th
 
 All current models run with 1M context. Opus 4.6 and Sonnet 4.6 need extra settings for 1M (see [Configuration](#configuration)).
 
+To start new sessions on the bridge, set `"defaultProvider": "claude-bridge"` in pi's `settings.json`. pi itself follows that only when `defaultModel` is set too, and otherwise starts on Anthropic or Bedrock when `ANTHROPIC_API_KEY` or `AWS_PROFILE` is in the environment; the bridge then moves the new session to its first model in `/model`. A model you choose always wins: `--model`, `--provider`, `--models`, `defaultModel` or `enabledModels` in settings, a resumed session's own model, or `/model`. Nothing is written to `settings.json`.
+
 pi's tools are bridged to Claude Code, but you continue to use pi as usual:
 
 - Bash commands get Claude Code's 120-second default timeout since Claude expects it but pi's bash has no default limit.
