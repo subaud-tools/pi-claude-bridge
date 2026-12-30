@@ -22,5 +22,5 @@ process.env.CLAUDE_BRIDGE_DEBUG_PATH = join(root, "claude-bridge.log");
 delete process.env.CLAUDE_BRIDGE_RECORD_STREAM;
 // Tests that run real Claude Code against a local stub set their own key and base URL;
 // the developer's backend and auth overrides would take precedence over those.
-for (const key of ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) delete process.env[key];
+for (const key of ["CLAUDE_BRIDGE_SUBSCRIPTION", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) delete process.env[key];
 process.on("exit", () => rmSync(root, { recursive: true, force: true }));

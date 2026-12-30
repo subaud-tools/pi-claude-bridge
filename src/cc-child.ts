@@ -69,6 +69,20 @@ const PARENT_SESSION_VARS = [
 // these, so a child pointed elsewhere would resume a session the bridge never wrote.
 const SESSION_STORAGE_VARS = ["CLAUDE_CONFIG_DIR", "HOME", "USERPROFILE"];
 
+// CLAUDE_BRIDGE_SUBSCRIPTION=1 makes this pi process use the Claude subscription login: an
+// API key, an auth token and Bedrock are left aside. Dropping them from the child's env
+// handles the shell; ~/.claude/settings.json has its own `env`, applied by Claude Code
+// itself, which only blanks in the flag-level settings override (pinned in
+// tests/int-cc-contracts.mjs). Every query needs both halves: stampedChildEnv and
+// subscriptionSettings.
+const SUBSCRIPTION_BLANKS = { ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_USE_BEDROCK: "" } as const;
+const subscriptionOnly = () => process.env.CLAUDE_BRIDGE_SUBSCRIPTION === "1";
+
+/** Claude Code settings that go with CLAUDE_BRIDGE_SUBSCRIPTION=1; empty when it isn't set. */
+export function subscriptionSettings(): { env?: Record<string, string> } {
+	return subscriptionOnly() ? { env: { ...SUBSCRIPTION_BLANKS } } : {};
+}
+
 // Environment for every Claude Code subprocess. Config (ANTHROPIC_*, CLAUDE_CONFIG_DIR,
 // CLAUDE_CODE_USE_BEDROCK, ...) always passes through; parent-session markers are
 // dropped only when CLAUDECODE says pi was started from inside Claude Code. `overrides`
@@ -100,10 +114,14 @@ export function ccChildEnv(overrides: Record<string, string> = {}, parent: NodeJ
 // tools-common's harness rule prefers AGENT_SESSION_ID over the child's own
 // CLAUDE_CODE_SESSION_ID. It is set only alongside a stamped id and unset
 // otherwise, so an inherited marker never outlives the id it vouched for.
+//
+// The last step every query's env goes through, so CLAUDE_BRIDGE_SUBSCRIPTION applies here.
 export function stampedChildEnv(base: NodeJS.ProcessEnv, captured: string | undefined): Record<string, string | undefined> {
 	const id = captured?.trim() || undefined;
+	const env = { ...base };
+	if (subscriptionOnly()) for (const name of Object.keys(SUBSCRIPTION_BLANKS)) delete env[name];
 	return {
-		...base,
+		...env,
 		AGENT_SESSION_ID: id,
 		AGENT_SESSION_CHILD: id ? "1" : undefined,
 		...CC_CHILD_ENV,

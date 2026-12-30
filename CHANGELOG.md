@@ -2,6 +2,7 @@
 
 ## UNRELEASED
 
+- **Add: `CLAUDE_BRIDGE_SUBSCRIPTION=1` uses the Claude subscription for one pi process** — An API key, auth token or Bedrock set in the shell or in `~/.claude/settings.json` is left aside, and no file is changed.
 - **Add: Opus 5.6 and Sonnet 5.6 at 1M context** — both serve 1M through `[1m]` on Max (measured in `diag/CONTEXT-SIZE.md`), so they no longer fall back to 200K.
 - **Fix: cut resolution keeps a sibling attachment sharing a parent** — Raised in #327; not seen in real transcripts. Thanks @Oskii.
 - **Fix: no 400 loop when the last turn converts to nothing (#248)** — A rebuilt session whose tail was thinking from another provider, or a reply cut off mid-thought, ended on a placeholder the API rejects, and every retry failed the same way. That turn is now dropped, in the provider and in AskClaude. Thanks @vnetmx.

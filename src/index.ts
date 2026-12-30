@@ -29,7 +29,7 @@ import { updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
 import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
-import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText as rawResultErrorText, stampedChildEnv } from "./cc-child.js";
+import { bundledClaudeExecutable, CC_CHILD_ENV, ccChildEnv, CLAUDE_MD_EXCLUDES, errorMessage, REASONING_TO_EFFORT, resultErrorText as rawResultErrorText, stampedChildEnv, subscriptionSettings } from "./cc-child.js";
 import {
 	accountHasPlanWindows,
 	isOverageEventMissingUtilization,
@@ -577,7 +577,7 @@ async function runIsolatedSummary(
 				// prompt. --safe-mode drops CLAUDE.md, skills, plugins, hooks and custom output
 				// styles (managed policy still applies); outputStyle covers built-in ones such
 				// as "Concise"; --disable-slash-commands keeps a prompt that starts with "/" literal.
-				settings: { outputStyle: "default" },
+				settings: { outputStyle: "default", ...subscriptionSettings() },
 				extraArgs: { "safe-mode": null, "disable-slash-commands": null },
 				tools: [],
 				strictMcpConfig: true,
