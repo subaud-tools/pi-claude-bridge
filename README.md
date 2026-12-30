@@ -105,6 +105,8 @@ This example sends bridge requests through a proxy and keeps an exported gateway
 }
 ```
 
+To use your Claude subscription for one pi process whatever else is configured, start it with `CLAUDE_BRIDGE_SUBSCRIPTION=1`. The bridge then has Claude Code leave aside `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_USE_BEDROCK`, both from the environment (a `claude-bridge` credential's `env` included) and from the `env` in `~/.claude/settings.json`. No file is changed, and without the variable nothing is different. It doesn't cover an `apiKeyHelper`, Vertex, Foundry or the separate AskClaude package.
+
 ## Multiple Claude accounts
 
 Type `/claude-account` to open the accounts panel. Each session uses one account; two panes can use different ones at the same time, and a resumed session goes back to the account it last used.

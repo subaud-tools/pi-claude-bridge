@@ -1106,6 +1106,34 @@ test("flag-level outputStyle:default overrides a user-level output style", { tim
 	}
 });
 
+test("blank flag-level env values override a key, a token and Bedrock in the user's settings.json", { timeout: 120_000 }, async () => {
+	// An empty config directory has no login, so "Not logged in" shows CC reached for one
+	// instead of the settings file's credential (CLAUDE_BRIDGE_SUBSCRIPTION).
+	const configDir = mkdtempSync(join(tmpdir(), "cc-blank-env-"));
+	const blanks = { ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_USE_BEDROCK: "" };
+	const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
+	for (const name of [...Object.keys(blanks), "CLAUDE_CODE_OAUTH_TOKEN"]) delete env[name];
+	const run = async (fileEnv, settings) => {
+		writeFileSync(join(configDir, "settings.json"), JSON.stringify({ env: fileEnv }));
+		let text;
+		try {
+			for await (const message of query({
+				prompt: "Reply OK.",
+				options: providerOptions({ maxTurns: 1, persistSession: false, settingSources: ["user"], env, settings }),
+			})) if (message.type === "result") text = message.result;
+		} catch (error) { text ??= String(error); }
+		return text;
+	};
+	try {
+		assert.doesNotMatch(await run({ ANTHROPIC_API_KEY: "sk-ant-fake" }, {}), /Not logged in/, "CC did not use the settings file's key -- this test's control is obsolete");
+		for (const fileEnv of [{ ANTHROPIC_API_KEY: "sk-ant-fake" }, { ANTHROPIC_AUTH_TOKEN: "fake" }, { CLAUDE_CODE_USE_BEDROCK: "1", AWS_PROFILE: "no-such-profile" }]) {
+			assert.match(await run(fileEnv, { env: blanks }), /Not logged in/, Object.keys(fileEnv)[0]);
+		}
+	} finally {
+		rmSync(configDir, { recursive: true, force: true });
+	}
+});
+
 // --- The gitStatus cache pinning ---
 
 test("includeGitInstructions:false strips gitStatus and keeps the preset static across git transitions", { timeout: 180_000 }, async () => {
