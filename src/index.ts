@@ -1759,20 +1759,21 @@ const RETRY_REASONS: Partial<Record<SDKAPIRetryMessage["error"], string>> = {
 	authentication_failed: "it refused the sign-in",
 	cloud_credential_error: "the cloud sign-in failed",
 };
-/** The query whose retry pi's status line shows. */
-let retryShownFor: QueryContext | null = null;
+/** What pi's status line says for each query that waits for an answer; the latest shows. */
+const retries = new Map<QueryContext, string>();
 
-function showRetry(c: QueryContext, { attempt, max_retries, error }: SDKAPIRetryMessage): void {
+function showRetry(c: QueryContext, { attempt, max_retries, error, no_response }: SDKAPIRetryMessage): void {
 	const reason = RETRY_REASONS[error];
-	retryShownFor = c;
-	piUI?.setStatus?.("claude-retry", `Claude doesn't answer${reason ? `: ${reason}` : ""}. Try ${attempt} of ${max_retries}.`);
+	// With no_response, max_retries is that cause's own limit, normally 1, and not how many are left.
+	const count = no_response ? "" : `, ${attempt} of ${max_retries}`;
+	retries.delete(c);
+	retries.set(c, `Claude doesn't answer${reason ? `: ${reason}` : ""}. Trying again${count}.`);
+	piUI?.setStatus?.("claude-retry", retries.get(c));
 }
 
 /** The answer came, or the turn ended. */
 function clearRetry(c: QueryContext): void {
-	if (retryShownFor !== c) return;
-	retryShownFor = null;
-	piUI?.setStatus?.("claude-retry", undefined);
+	if (retries.delete(c)) piUI?.setStatus?.("claude-retry", [...retries.values()].at(-1));
 }
 
 /** Background consumer: iterates the SDK generator, pushing events to currentPiStream.
@@ -1972,10 +1973,11 @@ async function consumeQuery(
 				processStreamEvent(message, customToolNameToPi, model, queryCtx);
 				break;
 			case "assistant":
-				clearRetry(queryCtx);
 				// A completed echo can trail tool-result delivery. Record it for
 				// its original step, never render it again into the new pi stream.
-				if (!queryCtx.assistantSteps.get(message.message.id)?.emitted) processAssistantMessage(message, model, customToolNameToPi, queryCtx);
+				if (queryCtx.assistantSteps.get(message.message.id)?.emitted) break;
+				clearRetry(queryCtx);
+				processAssistantMessage(message, model, customToolNameToPi, queryCtx);
 				break;
 			case "result": {
 				// The failure itself was recorded above the guard, along with the served
