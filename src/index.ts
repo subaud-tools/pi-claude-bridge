@@ -1,7 +1,7 @@
 import { createAssistantMessageEventStream, ToolCallArgumentsStream, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type TextContent, type Tool, type UserMessage, toToolDeclaration } from "@earendil-works/pi-ai";
 import { getModels, registerApiProvider } from "@earendil-works/pi-ai/compat";
 import { isToolCallEventType, VERSION as PI_VERSION, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { query, type EffortLevel, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
+import { query, type EffortLevel, type SDKAPIRetryMessage, type SDKMessage, type SettingSource, type ThinkingConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { createSession, deleteSession, getSessionPath, type AssistantRecord } from "cc-session-io";
 import { createHash, randomUUID } from "node:crypto";
@@ -1314,6 +1314,7 @@ function endStream(stream: AssistantMessageEventStream, event: AssistantMessageE
 function endCurrentPiStream(c: QueryContext, event: AssistantMessageEvent): void {
 	endStream(c.currentPiStream!, event);
 	c.currentPiStream = null;
+	clearRetry(c);
 }
 
 /** The turn stopped on a tool call: end pi's stream so pi runs the tool. */
@@ -1750,6 +1751,30 @@ function toolCallRejection(message: SDKMessage, c: QueryContext): { toolCallId: 
 	return { toolCallId: id, describe: (when) => `Claude Code rejected pi's tool call "${call.name}" ${when}. Claude Code said: ${JSON.stringify(reason.trim())}` };
 }
 
+// Retries in words, for the kinds of error a person can do something with or wait out.
+const RETRY_REASONS: Partial<Record<SDKAPIRetryMessage["error"], string>> = {
+	overloaded: "it is overloaded",
+	rate_limit: "too many requests",
+	server_error: "its server reports an error",
+	authentication_failed: "it refused the sign-in",
+	cloud_credential_error: "the cloud sign-in failed",
+};
+/** The query whose retry pi's status line shows. */
+let retryShownFor: QueryContext | null = null;
+
+function showRetry(c: QueryContext, { attempt, max_retries, error }: SDKAPIRetryMessage): void {
+	const reason = RETRY_REASONS[error];
+	retryShownFor = c;
+	piUI?.setStatus?.("claude-retry", `Claude doesn't answer${reason ? `: ${reason}` : ""}. Try ${attempt} of ${max_retries}.`);
+}
+
+/** The answer came, or the turn ended. */
+function clearRetry(c: QueryContext): void {
+	if (retryShownFor !== c) return;
+	retryShownFor = null;
+	piUI?.setStatus?.("claude-retry", undefined);
+}
+
 /** Background consumer: iterates the SDK generator, pushing events to currentPiStream.
  *  Runs until the query ends. Per turn, the SDK yields stream_events (deltas), then
  *  an assistant message (completed blocks). On tool_use, the stream is ended by
@@ -1943,9 +1968,11 @@ async function consumeQuery(
 
 		switch (message.type) {
 			case "stream_event":
+				clearRetry(queryCtx);
 				processStreamEvent(message, customToolNameToPi, model, queryCtx);
 				break;
 			case "assistant":
+				clearRetry(queryCtx);
 				// A completed echo can trail tool-result delivery. Record it for
 				// its original step, never render it again into the new pi stream.
 				if (!queryCtx.assistantSteps.get(message.message.id)?.emitted) processAssistantMessage(message, model, customToolNameToPi, queryCtx);
@@ -1960,6 +1987,7 @@ async function consumeQuery(
 				break;
 			}
 			case "system":
+				if (message.subtype === "api_retry") showRetry(queryCtx, message);
 				break;
 			case "user":
 				// Prompt/tool-result echoes have no content events to emit. With
